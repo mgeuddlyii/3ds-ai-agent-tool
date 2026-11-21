@@ -130,3 +130,15 @@ tools/**/_*.py
 Thumbs.db
 desktop.ini
 build*/
+
+# ═════════════════════════════════════════════════════════════
+# ④ 系统说明书：正文不进仓库（版权 + 产物可重建）
+# ═════════════════════════════════════════════════════════════
+# Manual.bcma 是从**商业游戏卡带**里抽出来的说明书正文（DARC+BCLYT+BCLIM），
+# 版权不属于本项目，和 tools/guia/corpus 同理：本机打包验证可以，别分发。
+# 仓库里只保留 Manual.bcma.placeholder（259B 占位）作为"没有真样本"的退路。
+app/manual/root/Manual.bcma
+# CFA 与 IVFC 镜像都是 build_manual.py 的产物，能随时重建，提交只会让 clone 变慢。
+app/manual.cfa
+app/manual/manual_ivfc.bin
+app/manual/manual_ivfc.bin.level3

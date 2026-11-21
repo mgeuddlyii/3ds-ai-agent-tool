@@ -39,6 +39,7 @@ build_manual.py —— 产出 **系统说明书 CFA**（HOME 菜单左下角「?
 
 import argparse
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -154,6 +155,12 @@ def ensure_rsf(unique_id):
 
 
 def ensure_bcma():
+    """确保 app/manual/root/Manual.bcma 存在。
+
+    ⚠️ 真样本（来自商业游戏的 Manual.bcma）**不进公开仓库**（Nintendo 版权），
+    所以仓库里只放 `Manual.bcma.placeholder`（259B ASCII），本机放了真样本时
+    上面那个文件才会 >259 字节。这里做的是"没有真样本就用占位"的回填。
+    """
     os.makedirs(MANUAL_ROOT, exist_ok=True)
     if os.path.exists(BCMA):
         sz = os.path.getsize(BCMA)
@@ -162,6 +169,12 @@ def ensure_bcma():
                   "点开「?」会报错属预期" % sz)
         else:
             print("   BCMA : %s（%d 字节）" % (os.path.basename(BCMA), sz))
+        return True
+    ph = BCMA + ".placeholder"
+    if os.path.exists(ph):
+        shutil.copyfile(ph, BCMA)
+        print("   BCMA : 本机没有真样本，已从 %s 回填占位文件（%d 字节）"
+              % (os.path.basename(ph), os.path.getsize(BCMA)))
         return True
     with open(BCMA, "wb") as f:
         f.write(PLACEHOLDER)
