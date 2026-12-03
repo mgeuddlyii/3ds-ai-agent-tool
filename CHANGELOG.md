@@ -5,6 +5,33 @@
 
 ---
 
+## [0.99.7] — 2026-12-03 · 测试版
+
+### 新增
+
+- **流式生成可以中途停下了**：回复吐字到一半按 `B`（或 `START`），
+  请求立刻断开，**已经收到的字一个不丢**，也不算失败（状态行显示「取消」）。
+  页脚在流式期间会提示 `[B] 取消`
+- **首次设置加了一步「界面语言」**：第一屏就能选中/EN，选完立刻重画，
+  `A` 落盘写进 `config.json` 的 `ui.lang`；以后仍可在设置里改
+- `.cia` 形态带上**系统说明书**（HOME 菜单长按图标 →「说明书」）
+
+### 修复
+
+- **系统说明书从空壳变成真内容**：从真实游戏样本做出可用的 `Manual.bcma`，
+  双 content CIA 打通（此前只有 4 个占位页）
+- 英文界面下三处排版溢出（`Default model` 撑破标签位、两句页脚提示超宽被裁）
+- **引导步数自相矛盾**：页眉写「第 1 步 / 共 4 步」，页脚却写「请完成三步设置」，
+  第 4 步的标题还写「第 3 步 · AI 服务」—— 已统一成四步
+- 英文手册补齐 §2.12 `file.fetch` 与 §2.13 `ask` 两整节（此前被体积上限挤掉，
+  导致模型把下载落地目录答成 `pkgs/`），装载上限 24 → 28 KB
+
+### 变更
+
+- 对话请求从 `httpc` 全面改走 `httpx`（curl + mbedtls）：
+  3DS 自带 TLS 只到 1.1，握手常被服务商拒绝
+- 语音识别搬进工作线程，百度上行降到 8k，长句不再卡界面
+
 ## [0.99.6] — 2026-10-24 · 测试版
 
 ### 新增
@@ -118,6 +145,7 @@
 
 ---
 
+[0.99.7]: https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.7
 [0.99.6]: https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.6
 [0.99.5]: https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.5
 [0.99.4]: https://github.com/mgeuddlyii/3ds-ai-agent-tool/commits/v0.99.4

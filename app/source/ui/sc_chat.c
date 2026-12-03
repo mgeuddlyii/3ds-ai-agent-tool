@@ -428,6 +428,18 @@ static bool g_asr_armed;
  * ----------------------------------------------------------------------- */
 static int  g_live_slot = -1;
 static size_t g_live_len;
+
+/* ★ 流式期间用户按了 [B]：请求立刻停，已收到的部分保留。
+ *
+ * 为什么只能在这儿轮询按键：流式整个阻塞在 chat_completion_stream 里，
+ * 主循环停摆（只有 live_flush 被回调周期性地调一下）。所以"停下"的
+ * 入口只能在 live_flush 里读一次键 —— 而且这一下由我们**吃掉**，
+ * 主循环之后不会再看到它（正好：不会误触 B = 回主页）。
+ *
+ * 传输层的通路是现成的：on_delta 返回 false → dc.stop → sink 返回 0
+ * → curl 断开 → chatapi 把"叫停"当成功（收多少算多少），见 chatapi.c
+ * 里 sink_sse 的 return 0。这里只负责把那个 false 喂出去。 */
+static bool g_live_cancel;
 static u64  g_live_tick;
 static int  g_live_count;
 static int  g_live_trace;       /* 已记了几条长度轨迹 */
@@ -1265,6 +1277,14 @@ static void pump_autorun(void)
 
     autorun_tick(&keys, &tx, &ty, &stick_y, &shot, &quit);
 
+    /* ★ 流式期间唯一的"用户还能操作"的地方就是这里（和 live_flush 的
+     *   真机按键轮询）。脚本要能验"按下停止会怎样"，就必须认这条路 ——
+     *   脚本的键是合成的，不会出现在 hidKeysDown() 里。 */
+    if (!g_live_cancel && (keys & (KEY_B | KEY_START))) {
+        g_live_cancel = true;
+        app_note("live: cancel requested by script at %d bytes", (int)g_live_len);
+    }
+
     /* keys 丢掉：流式期间不响应按键（"取消"是 M7 的事）。
      * quit 也丢掉：脚本喊退出也不能在这儿退，会把连接留在半路。
      * stick_y 同样丢掉：流式期间上屏在自动跟随最新内容（reanchor），
@@ -1333,6 +1353,16 @@ static void live_flush(void)
     if (!s || !s->render_top)
         return;
 
+    /* 流式期间唯一还活着的周期点，就在这里收「停止」。
+     * 只认按下沿，且停一次就够 —— g_live_cancel 置上之后不再重复记。 */
+    if (!g_live_cancel) {
+        hidScanInput();
+        if (hidKeysDown() & (KEY_B | KEY_START)) {
+            g_live_cancel = true;
+            app_note("live: cancel requested at %d bytes", (int)g_live_len);
+        }
+    }
+
     r_target(R_SCREEN_TOP);
     r_begin(w_c(C_SLOT_BG));
     w_overflow_reset();          /* 每帧从零计，与 app_render 一致 */
@@ -1367,6 +1397,11 @@ static void live_flush(void)
 static bool on_delta(const char *delta, bool reasoning, void *user)
 {
     (void)user;
+
+    /* 用户按了 [B]：从这里往下不再追加。false 会让 chatapi 把 stop 置上，
+     * sink 返回 0，curl 断开 —— 已经追加进去的字一个都不会丢。 */
+    if (g_live_cancel)
+        return false;
 
     if (g_live_slot < 0 || g_live_slot >= g_count)
         return true;
@@ -1666,6 +1701,7 @@ static void do_real_send(void)
         g_live_count = 0;
         g_live_trace = 0;
         g_live_snap  = 0;
+        g_live_cancel = false;          /* 每一轮重新允许叫停 */
         g_live_tick  = svcGetSystemTick();
         if (g_live_slot >= 0 && g_live_slot < g_count) {
             /* 占位转正：内容马上要长进来，它从现在起是 AI 真的说过的话 */
@@ -1681,6 +1717,15 @@ static void do_real_send(void)
                                     on_delta, NULL, &res);
         g_live_slot = -1;
         stream_ok = ok;
+
+        /* 叫停过的这一轮：ok 仍是 true（收多少算多少，见 chatapi.c），
+         * 但界面上得说清"这不是完整回复"，否则用户会以为自己看到的
+         * 就是全部答案。文案复用已有的「取消」，不新增编号。 */
+        if (g_live_cancel) {
+            app_note("live: stopped by user, kept=%d bytes", (int)g_live_len);
+            app_status_set(S(S0288));
+            g_live_cancel = false;
+        }
 
         if (!ok) {
             /* 退回非流式。理由要记下来 —— "为什么这条没流式"是个会被问的问题。
@@ -2556,7 +2601,18 @@ static void render_top(void)
      * 不写这一句，用户永远不知道那个环可以点；而离线演示与豆包
      * 不画环（ctx_ring_visible），那句对它们也不出现 ——
      * 提示一个不存在的交互比不提示更糟。 */
-    w_top_footer(app_status(), ctx_ring_visible() ? S(S0907) : "");
+    /* 流式期间页脚右侧改成「[B] 取消」—— 这是唯一能停下来的地方，
+     * 不写在屏上就没人知道（主循环这时是阻塞的，见 live_flush 的注释）。 */
+    {
+        char foot2[32];
+        const char *f2 = ctx_ring_visible() ? S(S0907) : "";
+
+        if (g_live_slot >= 0) {
+            snprintf(foot2, sizeof foot2, "[B] %s", S(S0288));
+            f2 = foot2;
+        }
+        w_top_footer(app_status(), f2);
+    }
 
     /* 弹窗开着：上屏内容整块盖住（面板 {0,26,400,172}，形状理由见
      * ctx_popup_top 上方注释）。正常内容**照画** —— 盖住它是弹窗的

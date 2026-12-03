@@ -37,7 +37,19 @@ try:
 except Exception:
     ciainfo = None
 
-VERSION = "0.99.6"
+# ★ 与 shared/ota.h 的 APP_VERSION_NAME 必须同源（2026-12-03）：
+#   这里写死过一次 0.99.6，结果 0.99.7 的产物打出来的包还是 0.99.6 ——
+#   而 sha256 复核全部通过（它复核的是"打进包里的那份"），
+#   所以从输出上看不出错，只有下载的人才发现版本号没变。
+def _app_version():
+    import re
+    with open(os.path.join(ROOT, "shared", "ota.h"), encoding="utf-8") as fh:
+        m = re.search(r'#define\s+APP_VERSION_NAME\s+"([^"]+)"', fh.read())
+    if not m:
+        raise SystemExit("!! shared/ota.h 里找不到 APP_VERSION_NAME —— 不给兜底值")
+    return m.group(1)
+
+VERSION = _app_version()
 RELEASE = os.path.join(ROOT, "release")
 PACKDIR = os.path.join(ROOT, "dist", "pack-" + VERSION)
 ZIPPATH = os.path.join(ROOT, "dist", "AIConsole-%s-pack.zip" % VERSION)

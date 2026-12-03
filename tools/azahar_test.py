@@ -182,6 +182,55 @@ wait 2
 quit
 """
 
+SCRIPT_LN = """\
+# 首启第 1 步·语言页：默认中文 -> RIGHT 切英文（应当立刻重画）
+# -> A 落盘 -> 后面几步跟着变英文。
+# 写这一趟的原因：语言页在 A 趟里只是"顺手第一个 A"，没有任何断言 ——
+# 选了英文之后到底有没有生效、后面几页是不是还是中文，从没验过。
+wait 20
+shot 1_lang_zh
+key RIGHT
+wait 4
+shot 2_lang_en
+key A
+wait 6
+shot 3_step2_en
+key A
+wait 5
+key A
+wait 6
+shot 4_step4_en
+quit
+"""
+
+SCRIPT_SB = """\
+# 流式期间按 [B] 停下：应当立刻断流、已收到的部分保留、不算失败。
+#
+# 为什么单独一趟：取消通路在传输层是现成的（on_delta 返回 false →
+# sink 返回 0 → curl 断开），但它从来没有被任何一趟按到过 ——
+# "写好了但从没跑过的分支"和"没写"在发版前是同一件事。
+# 键序照抄 M 趟（含两个 shot）：少一层隔帧，滑轨会落到「状态」格，
+# Y 就变成"看内存"了 —— 2026-12-03 第一次跑就是这样，status 里只有
+# `chat: rail -> 5` 和 stat: mem，一条 chat: 都没有，看着像没实现。
+wait 20
+key A
+wait 8
+shot 1_chat_ready
+key SELECT
+wait 3
+shot 2_chat_qp
+key RIGHT
+wait 4
+key Y
+wait 20
+shot 3_before_stop
+key B
+wait 10
+shot 4_after_stop
+wait 3
+quit
+"""
+
 SCRIPT_B = """\
 # 二次启动：应当直接落在主界面，不再出现引导
 wait 20
@@ -2050,6 +2099,10 @@ quit
 PASSES = {
     "A": dict(script=SCRIPT_A, shots=9, title="首启 · 引导三屏 + 新手教程四屏"),
     "B": dict(script=SCRIPT_B, shots=1, title="二次启动 · 跳过引导"),
+    "LN": dict(script=SCRIPT_LN, shots=4,
+               title="首启语言页 · 选 English 立刻生效 + 落盘"),
+    "SB": dict(script=SCRIPT_SB, shots=4,
+               title="流式中途取消 · 按 B 停，已收部分保留"),
     "C": dict(script=SCRIPT_C, shots=2, title="横幅回归 · 未备份提醒"),
     "D": dict(script=SCRIPT_D, shots=2, title="教程可跳过 · 主界面能回来"),
     "E": dict(script=SCRIPT_E, shots=3, title="OTA · 说明查看 + 校验 + 安装离线更新包"),
@@ -2516,7 +2569,7 @@ def run_pass(tag, spec, ctx):
     # ★ 趟 "7" 也必须清配置：它的脚本从**引导段开头**跑（同 0/4/5），
     #   有 config.json 的话首启会跳过引导，后面那串 key 全打在主页上。
     clear_pass_artifacts(roots,
-                         drop_config=(tag in ("A", "D", "0", "1", "4", "5", "7", "8")))
+                         drop_config=(tag in ("A", "D", "LN", "0", "1", "4", "5", "7", "8")))
     write_autorun(roots, spec["script"])
     # 按**实际配置的 exe 名**清场（见 kill_stale_azahar 的说明）：
     # 写死 "azahar.exe" 会误杀另一个会话的实例，且清不掉改名副本的残留。
@@ -2572,6 +2625,16 @@ def run_pass(tag, spec, ctx):
         # 短语也钉死：不能借内置默认列表（见 NEUTRAL_PHRASE 的说明）。
         stage_phrases_neutral(roots)
         print("M 趟：已切到离线演示（provider=demo，不联网、不用真 Key）")
+    if tag == "SB":
+        # 验的是"流式期间按 B 停下"，不是首启也不是联网：
+        # 用离线演示夹具（分块回调完全一致），并确保配置处于**已过引导**的常态。
+        # 不加这一步时，若上一条跑的是 LN（它把 config 清掉了），
+        # 这一趟的 A/SELECT/RIGHT/Y 全打在引导页上，status 里一条 chat: 都没有 ——
+        # 看着像"取消功能没实现"，其实压根没发消息。
+        stage_demo(roots)
+        stage_phrases_neutral(roots)
+        stage_ready_config(roots)
+        print("SB 趟：离线演示 + 已过引导的配置")
     if tag == "N":
         backup_config(roots)
         # 用和 M 趟同样的离线演示夹具：本趟得真的"发出去"才看得到上下文，
@@ -3052,6 +3115,86 @@ def assertions(res):
         """
         hit = [l for l in pool if sub in l]
         return hit[-1] if hit else None
+
+    if tag == "SB":
+        print("-- 断言 SB：流式中途按 B 停止 --")
+        # 同 H 趟：真吐过字就会多出 app 自拍的流式取证（stream_1_*），
+        # 总数写死必然假失败。分开数，只有脚本拍的那些才算"排好的镜头"。
+        base = [p for p in res["shots"] if "stream_" not in os.path.basename(p)]
+        expect(len(base) == res["expect"] * 2,
+               "脚本截图 = %d 张（%d 组 x 顶底屏）" % (len(base), res["expect"]),
+               problems)
+
+        st = res["status"]
+        lines = [l.strip() for l in st.splitlines()]
+
+        expect(any("live: cancel requested" in l for l in lines),
+               "按键被流式循环收到了（live: cancel requested）", problems)
+        kept = [l for l in lines if "live: stopped by user" in l]
+        expect(bool(kept),
+               "停止后走了收尾（%s）" % (kept[-1] if kept else "没有 stopped 记录"),
+               problems)
+        if kept:
+            # "kept=0" 说明按下时一个字都还没到 —— 那不算"保留已收部分"
+            n = kept[-1].split("kept=")[-1].split()[0]
+            expect(n.isdigit() and int(n) > 0,
+                   "已收到的正文被保留（kept=%s 字节）" % n, problems)
+
+        # 叫停不是失败：chat: 那行必须是 ok，不能是 fail
+        chat_ok = [l for l in lines if l.startswith("chat: ok")]
+        expect(bool(chat_ok),
+               "叫停算成功而不是失败（%s）"
+               % (chat_ok[-1] if chat_ok else "没有 chat: ok 记录"), problems)
+
+        expect(kv(st, "end_screen") == "SCREEN_CHAT",
+               "end_screen = SCREEN_CHAT（停在对话屏，没被踢走）", problems)
+
+    if tag == "LN":
+        print("-- 断言 LN：首启语言页（选 English 立刻生效并落盘）--")
+        expect(len(res["shots"]) == res["expect"] * 2,
+               "截图数 = %d（%d 组 x 顶底屏）"
+               % (res["expect"] * 2, res["expect"]), problems)
+
+        st = res["status"]
+        cfg = res["cfg"]
+
+        # ① 语言页真的落盘了 —— 这是"有没有让你选英文的地方"的正面证据。
+        #    判据看的是 app 自己记的那行 welcome: lang=，不是我们猜的。
+        notes = [l.strip() for l in st.splitlines()]
+        picked = [l for l in notes if l.startswith("welcome: lang=")]
+        expect(bool(picked) and picked[-1].endswith("=en"),
+               "语言页保存了 English（%s）"
+               % (picked[-1] if picked else "status 里没有 welcome: lang= 记录"),
+               problems)
+
+        # ② 配置里必须是 en，且**这一趟没被别的默认值盖回去**
+        if cfg is None:
+            expect(False, "config.json 没生成 —— 语言选择没落盘", problems)
+        else:
+            got = cfg.get("ui", {}).get("lang")
+            expect(got == "en",
+                   "config.json 的 ui.lang = %r（期望 'en'）" % (got,), problems)
+
+        # ③ 界面的当前语言也要跟着变（uistr_set_lang 的即时效果）
+        expect(kv(st, "ui_lang") == "en",
+               "status: ui_lang = en（界面文案确实切过去了）", problems)
+
+        # ④ 按 RIGHT 之后**这一帧就重画**：两张图必须不同。
+        #    只验配置不验画面的活，"选了但界面还是中文"这种最难受的
+        #    状态（用户看不懂菜单）会被判成通过。
+        a = [p for p in res["shots"]
+             if os.path.basename(p).endswith("1_lang_zh_top.bmp")]
+        b = [p for p in res["shots"]
+             if os.path.basename(p).endswith("2_lang_en_top.bmp")]
+        if a and b:
+            expect(not _same_bytes(a[0], b[0]),
+                   "按 RIGHT 后上屏立刻变了（不是等进主界面才生效）", problems)
+        else:
+            expect(False, "缺少 1_lang_zh / 2_lang_en 上屏截图", problems)
+
+        # ⑤ 还停在引导里（这一趟不往下走完，避免把引导完成态也连带验砸）
+        expect(kv(st, "start_screen") == "SCREEN_WELCOME",
+               "start_screen = SCREEN_WELCOME（确实从引导开始）", problems)
 
     if tag == "A":
         print("-- 断言 A：首启三屏 → config.json 落盘 --")
@@ -6305,6 +6448,35 @@ def stage_demo(roots):
 
 #: N 趟用的人设。写成模块级常量，是因为断言要拿它核对 app 自报的字节数。
 N_PERSONA = "你是一只说话简短干脆的猫。"
+
+
+def stage_ready_config(roots):
+    """把 config.json 摆成"已经走过引导"的常态（各对话趟都该有这一层）。
+
+    只补缺的字段，不覆盖已有配置 —— 各趟的其它夹具（主题、语言等）
+    已经把 config 调成它想要的样子，这里再整份重写会把那些改动冲掉。
+    """
+    import json as _json
+    for r in roots:
+        p = os.path.join(r, "3ds", "aiconsole", "config.json")
+        d = {}
+        if os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    d = _json.load(fh)
+            except Exception:                                   # noqa: BLE001
+                d = {}
+        d.setdefault("version", 2)
+        d["first_run_completed"] = True
+        d["tutorial_completed"]  = True
+        ai = d.setdefault("ai", {})
+        ai.setdefault("provider", "demo")
+        ai.setdefault("model", "demo")
+        ai.setdefault("base_url", "")
+        ai.setdefault("stream", True)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            _json.dump(d, fh, ensure_ascii=False, indent=2)
 
 
 def _clear_chat_slots(roots):

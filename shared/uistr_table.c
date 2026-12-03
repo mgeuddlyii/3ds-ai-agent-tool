@@ -47,7 +47,7 @@ static const char *const g_zh[] = {
     "已切换，但写不进配置文件（SD 卡不可写）",  /* S0032 */
     "已切到 %s（%s）。它还没有配置凭据，发消息会失败。",  /* S0033 */
     "已切到 %s（%s）",  /* S0034 */
-    "首次启动：请完成三步设置",  /* S0035 */
+    "首次启动：请完成四步设置",  /* S0035 */
     "配置文件无法解析，已重置为默认值",  /* S0036 */
     "引导未完成，继续设置",  /* S0037 */
     "已跳过引导（第 %d 次启动）",  /* S0038 */
@@ -672,7 +672,7 @@ static const char *const g_zh[] = {
     "不会修改系统固件",  /* S0657 */
     "不会上传你的游戏存档",  /* S0658 */
     "不会在你不知情时执行操作",  /* S0659 */
-    "首次设置 · 一共 3 步，大约 1 分钟",  /* S0660 */
+    "首次设置 · 一共 4 步，大约 1 分钟",  /* S0660 */
     "这个应用能做什么",  /* S0661 */
     "任何会改动系统的操作，都会先弹确认框。",  /* S0662 */
     "先把边界说清楚",  /* S0663 */
@@ -698,7 +698,7 @@ static const char *const g_zh[] = {
     "流式输出",  /* S0683 */
     "两种配法：在机器上填，或改卡里的 key.txt。",  /* S0684 */
     "按左边现在就能敲；右边先跳过也行。",  /* S0685 */
-    "第 3 步 · AI 服务",  /* S0686 */
+    "第 4 步 · AI 服务",  /* S0686 */
     "还能填自定义网址和模型；",  /* S0687 */
     "右边「完成设置」先跳过 —— 下一屏会教你用卡里的 key.txt。",  /* S0688 */
     "在机器上填",  /* S0689 */
@@ -1046,7 +1046,7 @@ static const char *const g_en[] = {
     "Switched, but the config file could not be written (SD card not writable)",  /* S0032 */
     "Switched to %s (%s). It has no credential yet, so sending will fail.",  /* S0033 */
     "Switched to %s (%s)",  /* S0034 */
-    "First run: complete the three setup steps",  /* S0035 */
+    "First run: complete the four setup steps",  /* S0035 */
     "Config file could not be parsed; reset to defaults",  /* S0036 */
     "Setup not finished; continuing setup",  /* S0037 */
     "Setup skipped (launch #%d)",  /* S0038 */
@@ -1454,7 +1454,7 @@ static const char *const g_en[] = {
     "Come back here and press Y to import",  /* S0440 */
     "[L]Type one  [Y]Import  [SELECT]Guide",  /* S0441 */
     "[in use] ",  /* S0442 */
-    "Default model",  /* S0443 */
+    "Model",  /* S0443 */
     "[SELECT] Request guide   [B] Back",  /* S0444 */
     "Selected key",  /* S0445 */
     "(nothing selected)",  /* S0446 */
@@ -1662,8 +1662,8 @@ static const char *const g_en[] = {
     "Empty document — maybe this page is drawn entirely by script.",  /* S0648 */
     "[Up/Dn] scroll     [B] Back",  /* S0649 */
     "Boundaries first, features second.",  /* S0650 */
-    "A backup is not forced, but it will nag until you deal with it.",  /* S0651 */
-    "Keys are stored encrypted on the card; the URL and model can be changed here too.",  /* S0652 */
+    "Not forced, but it keeps reminding you.",  /* S0651 */
+    "Keys are encrypted; URL and model editable",  /* S0652 */
     "Talk to the AI and ask for game guides",  /* S0653 */
     "Take a screenshot and let the AI analyse it",  /* S0654 */
     "Adjust system settings (brightness, volume, and so on)",  /* S0655 */
@@ -1671,7 +1671,7 @@ static const char *const g_en[] = {
     "It will not modify system firmware",  /* S0657 */
     "It will not upload your game saves",  /* S0658 */
     "It will not act without your knowing",  /* S0659 */
-    "First setup — 3 steps, about 1 minute",  /* S0660 */
+    "First setup — 4 steps, about 1 minute",  /* S0660 */
     "What this app can do",  /* S0661 */
     "Anything that changes the system asks you first.",  /* S0662 */
     "The boundaries, first",  /* S0663 */
@@ -1697,7 +1697,7 @@ static const char *const g_en[] = {
     "Streaming",  /* S0683 */
     "Two ways: type it in here, or edit key.txt on the card.",  /* S0684 */
     "Left works now; right can wait",  /* S0685 */
-    "Step 3 — AI service",  /* S0686 */
+    "Step 4 — AI service",  /* S0686 */
     "You can also fill in a custom URL and a model;",  /* S0687 */
     "skip 'Finish setup' on the right — the next screen teaches you key.txt on the card.",  /* S0688 */
     "Type it in here",  /* S0689 */
@@ -1884,7 +1884,7 @@ static const char *const g_en[] = {
     "Which language the AI answers in. Same as UI follows the interface.",  /* S0870 */
     "Press Left/Right to switch",  /* S0871 */
     "Pick the interface language. You can change it later in Settings.",  /* S0872 */
-    "Language can be switched any time",  /* S0873 */
+    "Language can be switched anytime",  /* S0873 */
     "Interface language: %s",  /* S0874 */
     "Checking for updates…",  /* S0875 */
     "Downloading… %d%%",  /* S0876 */
