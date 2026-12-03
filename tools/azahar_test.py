@@ -3439,7 +3439,24 @@ def assertions(res):
 
     elif tag == "H":
         print("-- 断言 H：真实发送（快捷短语 -> API -> 回复）--")
-        expect(len(res["shots"]) == res["expect"] * 2, "截图数 = 6", problems)
+        # 截图要分两拨数：脚本自己拍的（1/2/3 三组 × 顶底）和 app 按内容
+        # 进度自拍的流式取证（stream_1_1..4，顶底各一张，最多 8 张）。
+        # 写死总数 = 6 只在假 Key 趟成立；真 Key 拿到回复时会多出 8 张，
+        # 于是"链路明明通了"反而判 FAIL（2026-12-03 实测：14 张）。
+        base_shots = [p for p in res["shots"]
+                      if "stream_" not in os.path.basename(p)]
+        stream_shots = [p for p in res["shots"]
+                        if "stream_" in os.path.basename(p)]
+        expect(len(base_shots) == res["expect"] * 2,
+               "脚本截图 = %d 张（%d 组 x 顶底屏）"
+               % (len(base_shots), res["expect"]), problems)
+        if res.get("h_dummy"):
+            expect(not stream_shots,
+                   "假 Key 趟没有流式取证（本来就没字可吐）", problems)
+        else:
+            expect(len(stream_shots) >= 2 and len(stream_shots) % 2 == 0,
+                   "流式取证 %d 张（app 按内容分档自拍，顶底成对）"
+                   % len(stream_shots), problems)
         expect(kv(res["status"], "end_screen") == "SCREEN_CHAT",
                "end_screen = SCREEN_CHAT", problems)
 

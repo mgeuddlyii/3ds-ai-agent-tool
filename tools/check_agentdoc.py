@@ -88,19 +88,22 @@ def main():
     pkg_c = get_text(PKG_C)
     loc_h = get_text(LOCALE_H)
 
-    # ── 1. 二十个动作名必须与 hdr_match 白名单逐字一致 ──
+    # ── 1. 二十二个动作名必须与 hdr_match 白名单逐字一致 ──
     # ⚠️ 这份列表是**手写**的，所以它同时扮演两个角色：
     #   · 正向：模型必须被教会这每一个（文档里出现 ≥2 次）
     #   · 反向：actions.c 里多出列表外的动作 → 红（见下面 code_acts 那段）
     # 也就是说：**加动作时要连这里一起改**，否则要么红"文档没教"、
     # 要么将来删了动作这里忘了删而失去检查能力。两种红都比悄悄漏掉好。
+    # 2026-12-03：补 `file.fetch` / `ask` —— 它们早就在 actions.c 里注册了，
+    #   但上面那份列表一直没跟上，于是"代码有、文档没教"这件事被这条反向判据
+    #   抓了出来（模型一直不知道有这两个动作，等于白写）。
     print("\n[1] 动作白名单（AGENT.md 与 actions.c 的 hdr_match 必须一致）")
     ACTIONS = ["file.write", "pkg.install", "locale.set", "locale.clear",
                "ui.theme", "ui.fontsize", "ui.depth", "sec.level",
                "cfg.set", "sys.info", "file.list", "file.read",
                "font.install", "model.install",
                "file.delete", "file.rename", "key.remove", "key.switch",
-               "trash.purge", "svc.set"]
+               "trash.purge", "svc.set", "file.fetch", "ask"]
     for a in ACTIONS:
         # 判据是"至少出现 2 次"（一次在合法动作名列表、一次在链路/决策树），
         # 不是"全文出现过就算"。只看一次 = 判据会被文档里别处的同名字符串喂饱，
@@ -490,7 +493,7 @@ def main():
                 fail("英文版缺动作 %s（出现 %d 次，至少 2 次）"
                      % (a, agent_en.count(a)))
         # 关键数字必须与中文版一致（这些是设备端硬上限，翻译时最容易漏）
-        for num in ("512", "32 MB", "60", "24 KB", "128"):
+        for num in ("512", "32 MB", "60", "28 KB", "128"):
             if num in agent_en:
                 ok("英文版含关键数字 %s" % num)
             else:
