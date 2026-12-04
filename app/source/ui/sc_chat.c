@@ -56,6 +56,7 @@
 #include <3ds.h>
 #include <math.h>            /* ctx_ring_draw 每环一次 cosf/sinf */
 #include <stdarg.h>          /* vlog()：语音黑匣子 */
+#include <time.h>            /* time()：每条消息的时间戳 */
 #include <stdio.h>
 #include <string.h>
 #include "uistr.h"
@@ -104,6 +105,10 @@ typedef struct {
      * 展示时是**贴在正文上面的一块**，可以收起/展开，不是正文的一部分：
      * 混进正文会让用户以为 AI 在回答里自言自语。 */
     char think[CHAT_THINK_MAX];
+    /* 这条是什么时候说的（unix 秒；0 = 不知道，比如老版本写的记录）。
+     * 存在消息里而不是渲染时取"现在"—— 一屏里十条消息全都显示同一个
+     * 时间，那是刚启动的画面，不是它们真正说过的时间。 */
+    unsigned ts;
 } Msg;
 
 static Msg  g_msgs[CHAT_MAX];
@@ -513,6 +518,26 @@ static const char *kind_badge(MsgKind k)
     }
 }
 
+/* 一条消息的"头行"：`[我] 14:03 正文`。
+ *
+ * 数行走的也是它（msg_layout 里先 probe 一遍再画一遍），
+ * 所以时间戳不可能"画出来但没算进高度"——那正是最后一行被切一半的来源。
+ * ts == 0（老文件没写时间）时不占位，不显示 00:00 —— 那是编造。 */
+static void msg_head(int i, char *out, size_t cap)
+{
+    unsigned ts = g_msgs[i].ts;
+
+    if (ts) {
+        unsigned d = ts % 86400u;      /* 3DS 的 RTC 给的就是本地时间 */
+
+        snprintf(out, cap, "%s %02u:%02u %s", kind_badge(g_msgs[i].kind),
+                 d / 3600u, (d % 3600u) / 60u, g_msgs[i].text);
+    } else {
+        snprintf(out, cap, "%s %s", kind_badge(g_msgs[i].kind),
+                 g_msgs[i].text);
+    }
+}
+
 static RColor kind_color(MsgKind k)
 {
     switch (k) {
@@ -597,8 +622,7 @@ static int msg_layout(int i, float x, float y_in, float w, bool draw,
         float probe = y_in;
         int   sub   = 0;
 
-        snprintf(line, sizeof line, "%s %s",
-                 kind_badge(g_msgs[i].kind), g_msgs[i].text);
+        msg_head(i, line, sizeof line);
         sub += wrap_count(&probe, x, w, line, kind_color(g_msgs[i].kind), false);
         if (g_msgs[i].think[0]) {
             char hdr[72];
@@ -626,8 +650,7 @@ static int msg_layout(int i, float x, float y_in, float w, bool draw,
     /* ---- 绘制 ---- */
     r_rect(&(Rect){ x - 6, y - 2, 3, n * text_line_h(), 0 }, kind_bar(g_msgs[i].kind));
 
-    snprintf(line, sizeof line, "%s %s",
-             kind_badge(g_msgs[i].kind), g_msgs[i].text);
+    msg_head(i, line, sizeof line);
     y = w_wrap(x, y, w, line, kind_color(g_msgs[i].kind), text_line_h());
 
     if (g_msgs[i].think[0]) {
@@ -678,7 +701,10 @@ static void reanchor(void)
     g_scroll = start;
 }
 
-static void push_msg(MsgKind kind, const char *text, bool in_ctx)
+/* 时间戳在这一个地方落地：所有"往列表里加一条"的路都经过它，
+ * 于是不可能出现"某几类消息忘了带时间"的漏网。 */
+static void push_msg_ts(MsgKind kind, const char *text, bool in_ctx,
+                        unsigned ts)
 {
     if (g_count >= CHAT_MAX) {
         /* 满了就挤掉最旧的：屏幕本来就放不下更早的内容 */
@@ -697,11 +723,17 @@ static void push_msg(MsgKind kind, const char *text, bool in_ctx)
     g_msgs[g_count].kind = kind;
     g_msgs[g_count].think[0] = '\0';
     g_msgs[g_count].skip = !in_ctx;
+    g_msgs[g_count].ts = ts;
     ++g_count;
     text_changed(g_count - 1);
 
     /* 跟着滚到底部：新消息出现却要手动往下翻，是最招人烦的 */
     reanchor();
+}
+
+static void push_msg(MsgKind kind, const char *text, bool in_ctx)
+{
+    push_msg_ts(kind, text, in_ctx, (unsigned)time(NULL));
 }
 
 /* --------------------------------------------------------------------------
@@ -1126,7 +1158,7 @@ static void do_send(void)
      * 早先只有"成功回复后"才整份保存，于是：网络断、Key 失效、用户中途退出
      * —— 他刚打的那段话一个字都不会留在卡上。而"我说过的话"恰恰是他最
      * 不愿意丢的东西。 */
-    if (!chatlog_append(true, g_input))
+    if (!chatlog_append(true, g_input, g_msgs[g_count - 1].ts))
         app_note("chat: append(me) FAILED len=%d", (int)strlen(g_input));
 
     /* 占位消息：先占个位，请求回来后原地替换成真内容。
@@ -1280,7 +1312,7 @@ static void pump_autorun(void)
     /* ★ 流式期间唯一的"用户还能操作"的地方就是这里（和 live_flush 的
      *   真机按键轮询）。脚本要能验"按下停止会怎样"，就必须认这条路 ——
      *   脚本的键是合成的，不会出现在 hidKeysDown() 里。 */
-    if (!g_live_cancel && (keys & (KEY_B | KEY_START))) {
+    if (!g_live_cancel && (keys & KEY_B)) {
         g_live_cancel = true;
         app_note("live: cancel requested by script at %d bytes", (int)g_live_len);
     }
@@ -1357,7 +1389,7 @@ static void live_flush(void)
      * 只认按下沿，且停一次就够 —— g_live_cancel 置上之后不再重复记。 */
     if (!g_live_cancel) {
         hidScanInput();
-        if (hidKeysDown() & (KEY_B | KEY_START)) {
+        if (hidKeysDown() & KEY_B) {
             g_live_cancel = true;
             app_note("live: cancel requested at %d bytes", (int)g_live_len);
         }
@@ -1859,7 +1891,10 @@ static void do_real_send(void)
      *   把更早的内容截掉。现在改成 append，磁盘上的历史只增不减。
      * 失败不追加：失败提示不是对话内容。 */
     if (ok) {
-        if (!chatlog_append(false, res.reply))
+        if (!chatlog_append(false, res.reply,
+                            g_pending_slot >= 0 && g_pending_slot < g_count
+                                ? g_msgs[g_pending_slot].ts
+                                : (unsigned)time(NULL)))
             app_note("chat: append(ai) FAILED len=%d", (int)strlen(res.reply));
         save_conv_id();
 
@@ -2002,7 +2037,7 @@ static void export_history(void)
     for (int i = 0; i < g_count; ++i) {
         if (g_msgs[i].skip || !g_msgs[i].text[0])
             continue;
-        chatlog_item(msg_mine(i), g_msgs[i].text);
+        chatlog_item(msg_mine(i), g_msgs[i].text, g_msgs[i].ts);
         ++wrote;
     }
     chatlog_close();
@@ -2095,7 +2130,7 @@ static void think_toggle_latest(void)
  * 但"哪几条算最新的"只有这里知道。 */
 /* 恢复历史用的回调：chatlog_load 逐条喂过来，直接塞进消息列表 ——
  * 不进任何中间数组（40 条 × 1KB 不值得为它再开一份）。 */
-static void hist_cb(bool mine, const char *text, void *user)
+static void hist_cb(bool mine, const char *text, unsigned ts, void *user)
 {
     (void)user;
     /* ★ **不要**在这里 `if (g_count >= CHAT_MAX) return;`。
@@ -2104,7 +2139,7 @@ static void hist_cb(bool mine, const char *text, void *user)
      *   最近说的那些反而被挡在门外 —— 用户重启后看到满屏老对话，
      *   会以为"新的丢了"。push_msg 本来就有"满了挤掉最旧"的逻辑，
      *   交给它处理，留下的自然是最后 24 条。 */
-    push_msg(mine ? MSG_ME : MSG_AI, text, true);
+    push_msg_ts(mine ? MSG_ME : MSG_AI, text, true, ts);
 }
 
 void chat_reload_project(void)
@@ -2802,8 +2837,8 @@ static void chat_footer_hint(void)
          *
          * ⚠️ 两张表的**地址必须不同**（本就是两个数组），否则轮播会把
          *   "换了一组"误判成"同一组"，序号不归零。 */
-        static const char *HINT_KBD[7];     /* 键盘格：有发送这一条 */
-        static const char *HINT_GEN[6];     /* 其余格：处处成立的六条 */
+        static const char *HINT_KBD[8];     /* 键盘格：有发送这一条 */
+        static const char *HINT_GEN[7];     /* 其余格：处处成立的七条 */
         static bool hint_init;
         if (!hint_init) {
             hint_init = true;
@@ -2816,6 +2851,7 @@ static void chat_footer_hint(void)
             HINT_KBD[4] = S(S0960);     /* SELECT 换短语 */
             HINT_KBD[5] = S(S0961);     /* B 返回 · X 配 Key */
             HINT_KBD[6] = S(S0962);     /* L/R 也能切格 */
+            HINT_KBD[7] = S(S1009);     /* START 消息操作（重发/重生成/清空） */
 
             /* 其余格：不提 A/Y —— 它们每一格的语义都不一样，
              * 由各自的格子自己讲（选项格有自己的 S0963）。 */
@@ -2825,11 +2861,12 @@ static void chat_footer_hint(void)
             HINT_GEN[3] = S(S0960);
             HINT_GEN[4] = S(S0961);
             HINT_GEN[5] = S(S0962);
+            HINT_GEN[6] = S(S1009);     /* 同上：这一条不分格，哪一格都成立 */
         }
         if (g_tab == 1)
-            w_bot_footer_roll(HINT_KBD, 7, 3200);
+            w_bot_footer_roll(HINT_KBD, 8, 3200);
         else
-            w_bot_footer_roll(HINT_GEN, 6, 3200);
+            w_bot_footer_roll(HINT_GEN, 7, 3200);
     } else {
         /* 没配 Key（或豆包）：只给一条，不轮播 —— 这时候"怎么聊"不是问题，
          * "怎么连上"才是，多讲键位反而把那一句关键指引淹掉。 */
@@ -2914,11 +2951,184 @@ static void render_ask(void)
                         | (app_touch_on(&r) ? W_BTN_PRESSED : 0));
     }
 
-    w_bot_footer("A 选它   B 先不选");
+    w_bot_footer(S(S1010));
+}
+
+/* --------------------------------------------------------------------------
+ * 消息操作（START）
+ *
+ * 三个"对着对话本身"的动作，原来都没有入口：
+ *   · 重发 —— 发送失败后要重新打一遍那句话，而这恰恰是断网时最常做的事；
+ *   · 重新生成 —— 回复不满意想看另一版，只能改一个字重发；
+ *   · 清空 —— 想开新话题又不想新建任务，只能一条条等它被挤出去。
+ *
+ * 为什么是下屏整块菜单、而不是滑轨上第 6 格：滑轨那五格全是**输入手段**
+ * （选项/键盘/项目/文件/浏览）。这三个动作的对象是上屏那段对话，
+ * 混进滑轨会让人以为"切过去就能打字"。
+ *
+ * 为什么是 X：A 发送、B 返回、Y 键盘、SELECT 短语、L/R 与十字切格、ZL 说话，
+ * 顺手的键只剩 X —— 它原来的活是"去配 Key"，那是一次性动作，挪进这个菜单。
+ * **不能用 START**：main.c 把它当全局退出键，按下去是整个程序退出。
+ * ----------------------------------------------------------------------- */
+static bool g_more_open;
+static int  g_more_sel;
+/* 清空是不可撤销的，所以要点两下：第一下把这个按钮变成确认文案，
+ * 第二下才真清。不做成独立确认弹窗 —— 那样"清空"要多按两个键，
+ * 而这里真正需要防的只是手滑。 */
+static int  g_more_arm;
+
+#define MORE_N 4
+
+static const char *more_item(int i)
+{
+    switch (i) {
+        case 0:  return S(S1000);
+        case 1:  return S(S1001);
+        case 2:  return S(S1002);
+        default: return S(S1011);
+    }
+}
+
+static int last_mine(void)
+{
+    for (int i = g_count - 1; i >= 0; --i) {
+        if (msg_mine(i))
+            return i;
+    }
+    return -1;
+}
+
+/* 从 idx 起（含）整段截掉，并把磁盘上的记录改写成同样的内容。
+ *
+ * 为什么必须连磁盘一起改：截掉的若是"失败的那轮"，磁盘上还留着那两行，
+ * 下次进屏历史一读回来，用户会看到自己刚删掉的东西又出现了。
+ * 也不能只 append —— 这里是"删内容"，只能整份重写。 */
+static void truncate_from(int idx)
+{
+    if (idx < 0 || idx >= g_count)
+        return;
+    for (int i = idx; i < g_count; ++i)
+        text_changed(i);
+    g_count        = idx;
+    g_pending      = false;
+    g_pending_slot = -1;
+
+    if (chatlog_open(false, NULL, 0)) {
+        for (int i = 0; i < g_count; ++i) {
+            if (g_msgs[i].skip || !g_msgs[i].text[0])
+                continue;
+            chatlog_item(msg_mine(i), g_msgs[i].text, g_msgs[i].ts);
+        }
+        chatlog_close();
+    }
+    reanchor();
+}
+
+/* 重发 / 重新生成共用一个动作：把最后那句我说的话再发一次。
+ * 区别只在"什么时候允许"——重发只要说过话就行（失败后就是重试），
+ * 重新生成要求下面还挂着一条回复（否则跟重发一模一样，写两个入口反而费解）。 */
+static void resend(bool regen)
+{
+    int idx = last_mine();
+
+    if (idx < 0) {
+        app_status_set("%s", S(S1004));
+        return;
+    }
+    if (regen && idx == g_count - 1) {
+        app_status_set("%s", S(S1005));
+        return;
+    }
+    {
+        char txt[CHAT_TEXT];
+
+        snprintf(txt, sizeof txt, "%s", g_msgs[idx].text);
+        truncate_from(idx);
+        snprintf(g_input, CHAT_TEXT, "%s", txt);
+        app_status_set("%s", regen ? S(S1008) : S(S1007));
+        app_note("chat: %s from #%d", regen ? "regen" : "resend", idx);
+        do_send();
+    }
+}
+
+static void clear_session(void)
+{
+    for (int i = 0; i < g_count; ++i)
+        text_changed(i);
+    g_count        = 0;
+    g_scroll       = 0;
+    g_think_open   = -1;
+    g_pending      = false;
+    g_pending_slot = -1;
+    g_live_slot    = -1;        /* 表都空了，不能再有任何下标指着它 */
+    g_input[0]     = '\0';
+
+    /* open(false) 用的是 "wb"：打开即清空，close 之后就是 0 字节 */
+    if (chatlog_open(false, NULL, 0))
+        chatlog_close();
+
+    /* 会话 id 也要清：留着它续聊会接着服务端的旧上下文，
+     * 用户明明按了"清空"，AI 却还记得刚才说的事。 */
+    g_conv_id[0] = '\0';
+    {
+        char path[96];
+
+        conv_path(path, sizeof path);
+        remove(path);
+    }
+    reanchor();
+    app_status_set("%s", S(S1006));
+    app_note("chat: session cleared");
+}
+
+static void more_run(int sel)
+{
+    if (sel == 0) {
+        resend(false);
+    } else if (sel == 1) {
+        resend(true);
+    } else if (sel == 3) {
+        /* 豆包没有 Key 可配 —— 直接去扫码登录。两处提示（底屏文案、进屏那句）
+         * 写的都是"扫码登录"，这里送去 Key 教程就等于让用户按着提示走到错的地方。 */
+        app_push(chat_provider()->fmt == PROVIDER_FMT_DOUBAO
+                     ? SCREEN_DOUBAO : SCREEN_APIKEY);
+    } else if (!g_more_arm) {
+        g_more_arm = 1;
+        app_status_set("%s", S(S1003));
+        return;
+    } else {
+        clear_session();
+    }
+    g_more_open = false;
+    g_more_arm  = 0;
+}
+
+static void render_more(void)
+{
+    w_bot_header(S(S0997));
+    w_wrap((float)W_BOT_MARGIN, 30.0f, (float)W_BOT_USABLE,
+           S(S0998), w_c(C_SLOT_MUTED), TEXT_LINE_H);
+
+    for (int i = 0; i < MORE_N; ++i) {
+        Rect        r = { (float)W_BOT_MARGIN, 56.0f + (float)i * 38.0f,
+                          (float)W_BOT_USABLE, 34.0f, 0 };
+        const char *lab = (i == 2 && g_more_arm) ? S(S1003) : more_item(i);
+
+        w_button(&r, lab, (i == g_more_sel ? W_BTN_SELECTED : W_BTN_NORMAL)
+                          | (app_touch_on(&r) ? W_BTN_PRESSED : 0));
+    }
+    w_bot_footer(S(S0999));
 }
 
 static void render_bottom(void)
 {
+    /* 消息操作菜单：整屏归它（模态）。放在最前面 —— 它是用户刚按 START
+     * 主动叫出来的，任何别的分支先接管都会让"按了没反应"。 */
+    if (g_more_open) {
+        render_more();
+        return;
+    }
+
     /* AI 在等回答：整屏给选项页（用户要求"下屏自动切到它给的选项页"） */
     if (g_ask_opts[0]) {
         render_ask();
@@ -3159,6 +3369,34 @@ static void chat_handle(u32 down, u32 held)
         return;
     }
 
+    /* ★ 消息操作菜单开着：整屏归它，只认上下/A/B 和点按钮。
+     *   必须在下面那条"B 一律退屏"之前拦下 —— 否则按 B 会直接离开对话屏，
+     *   而用户以为只是关掉菜单。 */
+    if (g_more_open) {
+        int tx, ty;
+
+        if (down & KEY_UP)   { g_more_sel = (g_more_sel + MORE_N - 1) % MORE_N; g_more_arm = 0; return; }
+        if (down & KEY_DOWN) { g_more_sel = (g_more_sel + 1) % MORE_N;          g_more_arm = 0; return; }
+        if (down & KEY_A)    { more_run(g_more_sel); return; }
+        if (down & KEY_B)    { g_more_open = false; g_more_arm = 0; return; }
+
+        if (app_touch_down(&tx, &ty)) {
+            for (int i = 0; i < MORE_N; ++i) {
+                Rect r = { (float)W_BOT_MARGIN, 56.0f + (float)i * 38.0f,
+                           (float)W_BOT_USABLE, 34.0f, 0 };
+
+                if (w_hit(&r, tx, ty)) {
+                    if (i != g_more_sel)
+                        g_more_arm = 0;
+                    g_more_sel = i;
+                    more_run(i);
+                    return;
+                }
+            }
+        }
+        return;
+    }
+
     /* ★★ 2026-10-23 真机反馈：「只要选进去，就按 B 退不回主页面」。
      *
      *   查下来 B 在这条链上有三个吃法，用户得按 2~3 次才出得去：
@@ -3193,6 +3431,23 @@ static void chat_handle(u32 down, u32 held)
         return;
     }
 
+    /* ★★ X 必须在**滑轨/面板之前**拦：面板格的分发是
+     *   `dockui_keys(...); return;`，任何放在它后面的键都到不了 ——
+     *   2026-12-04 第一版就把它放在后面，结果只有"选项"格按得动 X，
+     *   在键盘格按 X 什么也不发生，紧接着的 A 反而被面板当成"发送"。
+     *   它做的是"对着整段对话"的事，跟当前在哪个格无关，所以提到这里。 */
+    if (down & KEY_X) {
+        /* ★ 为什么是 X 而不是 START（2026-12-04 实测踩到）：
+         *   main.c 把 **START 当全局退出键**（`if (down & KEY_START) break;`），
+         *   在对话屏按它不会"没反应"，而是**直接退出整个程序**。
+         *   脚本趟里按 START 之后所有步骤都被吞掉，正是这个原因。
+         *   X 原来的活（去配 Key）只是低频的一次性动作，挪进菜单即可。 */
+        g_more_open = true;
+        g_more_sel  = 0;
+        g_more_arm  = 0;
+        app_note("chat: more menu open");
+        return;
+    }
     /* 滑轨常驻，**最先判**：它是这一屏的"底盘"，
      * 排在输入逻辑后面的话，点滑轨会先被输入区吃掉。
      *
@@ -3589,14 +3844,6 @@ static void chat_handle(u32 down, u32 held)
         dockui_ime_open();
         dockui_ime_allow_send(true);      /* 同上：open 之后才生效 */
         app_status_set("拼音：选候选上屏，Y 直接发送");
-        return;
-    }
-    if (down & KEY_X) {
-        /* 豆包没有 Key 可配 —— X 直接去扫码登录。
-         * 两处提示（底屏文案、进屏那句）写的都是"扫码登录"，
-         * 这里要是还送去 Key 教程，就等于让用户按着提示走却到错的地方。 */
-        app_push(chat_provider()->fmt == PROVIDER_FMT_DOUBAO
-                     ? SCREEN_DOUBAO : SCREEN_APIKEY);
         return;
     }
     if (down & KEY_A) {

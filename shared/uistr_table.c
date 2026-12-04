@@ -184,7 +184,7 @@ static const char *const g_zh[] = {
     "[ZL]按住说话·松手识别  [L]导出  [R]改短语",  /* S0169 */
     "[A] 发送  [Y] 键盘  [SELECT] 短语  [ZL] 说话",  /* S0170 */
     "[Y] 键盘   [X] 扫码登录豆包",  /* S0171 */
-    "[Y] 键盘   [X] 配 API Key",  /* S0172 */
+    "[Y] 键盘   [X] 菜单",  /* S0172 */
     "没有可用的快捷短语",  /* S0173 */
     "已填入快捷短语（再按 SELECT 换一条，按 R 改这条）",  /* S0174 */
     "%s（决定由你来做，出了事也算你的）",  /* S0175 */
@@ -973,7 +973,7 @@ static const char *const g_zh[] = {
     "[Y] 发送消息 · [A] 改文字",  /* S0958 */
     "[ZL] 按住说话 · 松手自动识别",  /* S0959 */
     "[SELECT] 换个常用短语",  /* S0960 */
-    "[B] 返回主界面 · [X] 配 Key",  /* S0961 */
+    "[B] 返回 · [X] 操作菜单",  /* S0961 */
     "[L/R] 也能切格子 · 和十字键一样",  /* S0962 */
     "[←→] 切格  [↑↓] 选行  [A] 动作  [B] 返回",  /* S0963 */
     "检查更新",  /* S0964 */
@@ -1009,6 +1009,21 @@ static const char *const g_zh[] = {
     "落点",  /* S0994 */
     "会从网上下载这个文件到 pkgs/。下载完会算出摘要，不会执行它。",  /* S0995 */
     "会从网上下载并安装：下载到 pkgs/，摘要校验通过后装进 3ds/。",  /* S0996 */
+    "操作菜单",  /* S0997 */
+    "只动当前会话，不会碰别的任务",  /* S0998 */
+    "A 执行　B 返回",  /* S0999 */
+    "重发上一条",  /* S1000 */
+    "重新生成回复",  /* S1001 */
+    "清空本会话",  /* S1002 */
+    "确认清空？再按 A",  /* S1003 */
+    "还没有可重发的内容",  /* S1004 */
+    "还没有可重新生成的回复",  /* S1005 */
+    "已清空本会话",  /* S1006 */
+    "正在重发…",  /* S1007 */
+    "正在重新生成…",  /* S1008 */
+    "X 操作菜单",  /* S1009 */
+    "A 选它　B 先不选",  /* S1010 */
+    "AI 服务设置",  /* S1011 */
 };
 
 static const char *const g_en[] = {
@@ -1183,7 +1198,7 @@ static const char *const g_en[] = {
     "[ZL] Hold to talk, release to recognise  [L] Export  [R] Phrases",  /* S0169 */
     "[A] Send  [Y] Keyboard  [SELECT] Phrase  [ZL] Talk",  /* S0170 */
     "[Y] Keys   [X] Scan to sign in to Doubao",  /* S0171 */
-    "[Y] Keys   [X] Set API key",  /* S0172 */
+    "Y keyboard   X menu",  /* S0172 */
     "No quick phrase available",  /* S0173 */
     "Phrase inserted (SELECT for the next one, R to edit this)",  /* S0174 */
     "%s (you decide, and you own the consequences)",  /* S0175 */
@@ -1972,7 +1987,7 @@ static const char *const g_en[] = {
     "[Y] Send message; [A] Edit text",  /* S0958 */
     "[ZL] Hold to talk; release to transcribe",  /* S0959 */
     "[SELECT] Switch to next phrase",  /* S0960 */
-    "[B] Back to home; [X] Set API key",  /* S0961 */
+    "B back   X actions",  /* S0961 */
     "[L/R] Also switch tabs, same as D-pad",  /* S0962 */
     "[←→] Tab  [↑↓] Row  [A] Toggle  [B] Back",  /* S0963 */
     "Check for updates",  /* S0964 */
@@ -2008,6 +2023,21 @@ static const char *const g_en[] = {
     "Destination",  /* S0994 */
     "Downloads this file into pkgs/. It computes the hash afterwards and never runs it.",  /* S0995 */
     "Downloads and installs: fetches into pkgs/, verifies the hash, then installs into 3ds/.",  /* S0996 */
+    "Actions",  /* S0997 */
+    "Only this conversation is affected",  /* S0998 */
+    "A run   B back",  /* S0999 */
+    "Resend last message",  /* S1000 */
+    "Regenerate reply",  /* S1001 */
+    "Clear this chat",  /* S1002 */
+    "Sure? Press A again",  /* S1003 */
+    "Nothing to resend yet",  /* S1004 */
+    "No reply to regenerate",  /* S1005 */
+    "Chat cleared",  /* S1006 */
+    "Resending...",  /* S1007 */
+    "Regenerating...",  /* S1008 */
+    "X actions",  /* S1009 */
+    "A pick   B skip",  /* S1010 */
+    "AI service",  /* S1011 */
 };
 
 /* 供 uistr.c 用（数组本体是 static，只有这几个能出去） */

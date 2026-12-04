@@ -230,7 +230,7 @@ bool chatlog_open(bool human, char *out_path, size_t cap)
     return true;
 }
 
-void chatlog_item(bool mine, const char *text)
+void chatlog_item(bool mine, const char *text, unsigned ts)
 {
     if (!g_fp || !text)
         return;
@@ -253,6 +253,8 @@ void chatlog_item(bool mine, const char *text)
         /* JSONL：一行一条，读的时候可以逐行解析 */
         fputs("{\"mine\":", g_fp);
         fputs(mine ? "1" : "0", g_fp);
+        fputs(",\"t\":", g_fp);
+        fprintf(g_fp, "%u", ts);
         fputs(",\"text\":", g_fp);
         put_str(g_fp, text);
         fputs("}\n", g_fp);
@@ -337,7 +339,7 @@ static bool compact_keep_last(int keep)
     return true;
 }
 
-bool chatlog_append(bool mine, const char *text)
+bool chatlog_append(bool mine, const char *text, unsigned ts)
 {
     FILE *f;
     long size = 0;
@@ -365,6 +367,8 @@ bool chatlog_append(bool mine, const char *text)
 
     fputs("{\"mine\":", f);
     fputs(mine ? "1" : "0", f);
+    fputs(",\"t\":", f);
+    fprintf(f, "%u", ts);
     fputs(",\"text\":", f);
     put_str(f, text);
     fputs("}\n", f);
@@ -413,6 +417,7 @@ bool chatlog_close(void)
 static char     *g_line;          /* 按需 realloc，初值 NULL */
 static size_t    g_line_cap;
 static char      g_text[CHATLOG_TEXT_MAX];
+static unsigned  g_line_ts;       /* 这一行的 t 字段；0 = 老文件没写 */
 static bool      g_line_mine;
 static bool      g_text_oversize;  /* 本条 text 超 CHATLOG_TEXT_MAX，被截过 */
 static ChatlogFn g_fn;
@@ -477,6 +482,10 @@ static bool on_walk(const MiniJsonValue *v, void *user)
         g_line_mine = (v->num != 0.0);
         return true;
     }
+    /* 时间戳。老版本写的行没有这个字段 —— 那种行 ts 保持 0，
+     * 界面就显示"没有时间"，而不是拿当前时间顶上去（那等于编造）。 */
+    if (v->type == MJ_NUMBER && !strcmp(v->path, "t"))
+        g_line_ts = (unsigned)v->num;
     if (v->type == MJ_STRING && !strcmp(v->path, "text")) {
         size_t n = strlen(v->str);
 
@@ -520,6 +529,7 @@ int chatlog_load(ChatlogFn fn, void *user)
             continue;                    /* 空行、注释、被截断的尾巴都跳过 */
 
         g_line_mine     = false;
+        g_line_ts       = 0;
         g_text[0]       = '\0';
         g_text_oversize = false;
 
@@ -527,7 +537,7 @@ int chatlog_load(ChatlogFn fn, void *user)
         got_text = (g_text[0] != '\0');
 
         if (got_text) {
-            fn(g_line_mine, g_text, user);
+            fn(g_line_mine, g_text, g_line_ts, user);
             ++g_read;
             if (g_text_oversize)
                 ++g_oversize;

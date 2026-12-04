@@ -65,7 +65,13 @@ void chatlog_drop_slot(int idx, int total);
  * out_path 非空时回填实际写出的路径，方便界面提示"存哪儿了"。
  * ----------------------------------------------------------------------- */
 bool chatlog_open(bool human, char *out_path, size_t cap);
-void chatlog_item(bool mine, const char *text);
+
+/* ts = 这条消息发生的时间（unix 秒），0 = 不知道。
+ *
+ * 为什么要把时间一起存：界面上每条消息前面都显示 HH:MM，而历史是从盘上
+ * 读回来的 —— 不存时间的话，重启之后所有旧消息都只能显示"没有时间"，
+ * 同一条对话在重启前后长得不一样，用户会以为记录被改过。 */
+void chatlog_item(bool mine, const char *text, unsigned ts);
 bool chatlog_close(void);
 
 /* --------------------------------------------------------------------------
@@ -75,7 +81,8 @@ bool chatlog_close(void);
  * 要留住就自己拷走。这样避免为了读盘再开一个 40KB 的大数组。
  * 返回读到的条数（0 = 文件不在 / 读失败 / 格式不对）。
  * ----------------------------------------------------------------------- */
-typedef void (*ChatlogFn)(bool mine, const char *text, void *user);
+typedef void (*ChatlogFn)(bool mine, const char *text, unsigned ts,
+                          void *user);
 int chatlog_load(ChatlogFn fn, void *user);
 
 /* 上一次 chatlog_load 里有几条因为超过 CHATLOG_TEXT_MAX 被截短了。
@@ -105,4 +112,4 @@ bool chatlog_exists(void);
  * 追加写没有这两个问题：不打开就不动，打开也只往后写。
  * 文本里带换行/引号由内部的 put_str 转义，落盘永远是一行一条。
  * ----------------------------------------------------------------------- */
-bool chatlog_append(bool mine, const char *text);
+bool chatlog_append(bool mine, const char *text, unsigned ts);

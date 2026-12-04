@@ -5,6 +5,22 @@
 
 ---
 
+## [0.99.8] — 2026-12-04 · 测试版
+
+### 新增
+
+- **每条消息带时间戳**（`[我] 17:42 …`）。时间跟着消息一起存进历史，
+  重启后看到的还是当时那个时间，不会变成"现在"
+- **操作菜单（`X`）**：重发上一条 / 重新生成回复 / 清空本会话 / AI 服务设置。
+  失败后重发不用再打一遍；`X` 原来"去配 Key"挪进菜单（一次性动作不该占一个主键）
+
+### 修复
+
+- **`START` 不再是对话屏的功能键**：`main.c` 把它当全局退出键，
+  按下去直接退出整个程序（脚本趟里按 START 后所有步骤被吞就是这个原因）
+- 菜单入口必须在滑轨/面板之前拦：面板格 `dockui_keys(); return;`
+  会吞掉之后所有按键，第一版放在后面时只有"选项"格按得动 X
+
 ## [0.99.7] — 2026-12-03 · 测试版
 
 ### 新增
@@ -145,6 +161,7 @@
 
 ---
 
+[0.99.8]: https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.8
 [0.99.7]: https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.7
 [0.99.6]: https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.6
 [0.99.5]: https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.5

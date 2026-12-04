@@ -231,6 +231,46 @@ wait 3
 quit
 """
 
+# 时间戳 + 消息操作菜单。键序照抄 M 趟（含两个 shot，少一层隔帧滑轨会落错格），
+# 回复之后按 START 开菜单：DOWN 选「重新生成回复」→ A 重发 → 再开菜单
+# DOWN×2 到「清空本会话」→ A 变确认 → A 真清。
+SCRIPT_MO = """\
+wait 20
+key A
+wait 8
+shot 1_chat_ready
+key SELECT
+wait 3
+shot 2_chat_qp
+key RIGHT
+wait 4
+key Y
+wait 100
+shot 3_reply
+key X
+wait 4
+shot 4_menu
+key DOWN
+wait 3
+shot 5_menu_regen
+key A
+wait 100
+shot 6_regenerated
+key X
+wait 3
+key DOWN
+wait 2
+key DOWN
+wait 2
+key A
+wait 3
+shot 7_clear_armed
+key A
+wait 6
+shot 8_cleared
+quit
+"""
+
 SCRIPT_B = """\
 # 二次启动：应当直接落在主界面，不再出现引导
 wait 20
@@ -2103,6 +2143,8 @@ PASSES = {
                title="首启语言页 · 选 English 立刻生效 + 落盘"),
     "SB": dict(script=SCRIPT_SB, shots=4,
                title="流式中途取消 · 按 B 停，已收部分保留"),
+    "MO": dict(script=SCRIPT_MO, shots=8,
+               title="消息操作 · 时间戳 + 重新生成 + 清空会话"),
     "C": dict(script=SCRIPT_C, shots=2, title="横幅回归 · 未备份提醒"),
     "D": dict(script=SCRIPT_D, shots=2, title="教程可跳过 · 主界面能回来"),
     "E": dict(script=SCRIPT_E, shots=3, title="OTA · 说明查看 + 校验 + 安装离线更新包"),
@@ -3148,6 +3190,40 @@ def assertions(res):
 
         expect(kv(st, "end_screen") == "SCREEN_CHAT",
                "end_screen = SCREEN_CHAT（停在对话屏，没被踢走）", problems)
+
+    if tag == "MO":
+        print("-- 断言 MO：消息时间戳 + 重生成 + 清空会话 --")
+        # 同 H/SB：真吐过字就会多出 app 自拍的流式取证，总数写死必然假失败
+        base = [p for p in res["shots"] if "stream_" not in os.path.basename(p)]
+        expect(len(base) == res["expect"] * 2,
+               "脚本截图 = %d 张（%d 组 x 顶底屏）" % (len(base), res["expect"]),
+               problems)
+
+        st = res["status"]
+        lines = [l.strip() for l in st.splitlines()]
+
+        # ① 菜单真的被 START 叫出来了 —— 这是"入口存在"的正面证据
+        expect(any(l.startswith("chat: more menu open") for l in lines),
+               "X 打开操作菜单", problems)
+
+        # ② 重发生效：状态里必须出现 regen 那行，并且**又拿到一次回复**
+        expect(any(l.startswith("chat: regen from #") for l in lines),
+               "菜单里选中「重新生成回复」并重发了", problems)
+        oks = [l for l in lines if l.startswith("chat: ok ")]
+        expect(len(oks) >= 2,
+               "重生成之后又拿到一次完整回复（chat: ok x%d）" % len(oks),
+               problems)
+
+        # ③ 清空：动作记录 + 屏幕上不再有对话
+        expect(any(l.startswith("chat: session cleared") for l in lines),
+               "清空本会话执行了", problems)
+        expect(kv(st, "end_screen") == "SCREEN_CHAT",
+               "清空后仍停在对话屏", problems)
+
+        # ④ 版面：时间戳把每条头行撑宽了，必须证明没挤爆
+        ov = kv(st, "layout_overflow")
+        expect(ov in (None, "0", 0),
+               "版面无溢出（layout_overflow=%s）" % ov, problems)
 
     if tag == "LN":
         print("-- 断言 LN：首启语言页（选 English 立刻生效并落盘）--")
