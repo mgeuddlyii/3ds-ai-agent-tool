@@ -137,6 +137,10 @@ static void text_changed(int i)
         g_lines[i] = 0;
 }
 static int  g_scroll;
+/* 条内滚动（像素）。g_scroll 是**按条**跳的：当最后一条回复比一屏还高时，
+ * 按条跳一点用都没有 —— 它从头开始画、结尾被裁在屏外，而 g_scroll 只能
+ * 整条跳过。这里记"在最后一条内部又往上翻了多少"，只在 g_scroll==0 生效。 */
+static float g_intra;
 
 /* ★ 摇杆滚动（2026-10-23）：连续量 + 余数。
  *
@@ -699,6 +703,10 @@ static void reanchor(void)
         --start;
     }
     g_scroll = start;
+    /* 回到"最新一组"时条内偏移必须归零，否则新消息到了、屏幕却还停在
+     * 上一条被翻到一半的位置，看起来像"发送没反应"。 */
+    if (start == 0)
+        g_intra = 0.0f;
 }
 
 /* 时间戳在这一个地方落地：所有"往列表里加一条"的路都经过它，
@@ -2153,6 +2161,7 @@ void chat_reload_project(void)
      * 而那正是用户抱怨的现象（"换项目了但上屏没变"）。 */
     g_count       = 0;
     g_scroll      = 0;
+    g_intra  = 0;
     g_think_open  = -1;
     g_pending     = false;
     g_pending_slot = -1;
@@ -2229,6 +2238,7 @@ static void chat_enter(void)
         chatlog_set_slot(slot);
     }
     g_scroll = 0;
+    g_intra  = 0;
     g_pending = false;
     g_pending_slot = -1;
     g_live_slot = -1;
@@ -2621,6 +2631,23 @@ static void render_top(void)
     /* ★ 拼前缀用的缓冲必须跟 AI 槽位一样大 —— 曾经留成旧的 150 字节，
      * 长回复在这被截断、还腰斩 UTF-8 字符，屏上就是个断尾巴的半字。
      * 现在拼串的事整体挪进了 msg_layout()，那份缓冲也就跟着搬过去了。 */
+    /* ★ 最后一条比可视区还高：把它**底部对齐**。先让人看到刚吐出来的结尾，
+     *   再靠 g_intra 往上翻开头。不这么做的话长回复从头画、结尾裁在屏外，
+     *   而滚动又是按条跳的 —— 中间那几十行永远读不到（2026-12-04 修）。 */
+    if (g_scroll == 0 && g_count > 0) {
+        int   li  = g_count - 1;
+        float h   = (float)(msg_lines(li) * text_line_h());
+        float cap = h - (bottom - (float)W_TOP_CONTENT_Y);
+
+        if (cap > 0.0f) {
+            if (g_intra > cap)
+                g_intra = cap;
+            y -= cap - g_intra;      /* g_intra 越大，越往回翻（看开头） */
+        } else {
+            g_intra = 0.0f;
+        }
+    }
+
     for (int i = g_scroll; i < g_count && y <= bottom; ++i)
         msg_layout(i, x, y, w, true, &y);
 
@@ -3057,6 +3084,7 @@ static void clear_session(void)
         text_changed(i);
     g_count        = 0;
     g_scroll       = 0;
+    g_intra  = 0;
     g_think_open   = -1;
     g_pending      = false;
     g_pending_slot = -1;
@@ -3325,9 +3353,29 @@ static void chat_stick_scroll(void)
     g_stick_acc = 0;
 
     if (dy < 0) {                        /* 上推 = 往回看更早的 */
-        if (g_scroll > 0) --g_scroll;
+        if (g_scroll > 0) {
+            --g_scroll;
+        } else if (g_count > 0) {
+            /* 已经在最新一组：改成在最后一条**内部**翻，否则长回复的开头
+             * 与中间段永远看不到（按条跳只能整条跳过它）。 */
+            float h   = (float)(msg_lines(g_count - 1) * text_line_h());
+            float cap = h - ((float)W_TOP_CONTENT_B - (float)text_line_h()
+                             - (float)W_TOP_CONTENT_Y);
+
+            if (cap > 0.0f) {
+                g_intra += (float)text_line_h();
+                if (g_intra > cap)
+                    g_intra = cap;
+            }
+        }
     } else {                             /* 下推 = 往新的方向 */
-        if (g_scroll + 1 < g_count) ++g_scroll;
+        if (g_intra > 0.0f) {
+            g_intra -= (float)text_line_h();
+            if (g_intra < 0.0f)
+                g_intra = 0.0f;
+        } else if (g_scroll + 1 < g_count) {
+            ++g_scroll;
+        }
     }
 }
 
