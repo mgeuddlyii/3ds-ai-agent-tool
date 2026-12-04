@@ -47,12 +47,16 @@
  * 因此优先级是：**asr.txt 里的 key 覆盖这个内置值**。
  * 想用自己的 Key（或怀疑内置的被刷爆了），写 asr.txt 即可，不用重编程序。
  *
- * ★ 2026-10-23：这把 Key 是**故意**随源码公开的（用户确认：该账号余额为 0，
- *   仅供识别用，被刷也不影响任何付费资源）。所以它留在源码里，不另做抽离。
- *   ⚠️ 别把它当成"我们忘了删的密钥"而清空 —— 清空会让"按住 ZL 说话"
- *   直接退回"没配 Key"，而普通用户根本不知道要配什么。
+ * ★ 2026-12-04：**内置 Key 已移除**。此前留在这里的那把是硅基流动的，
+ *   当时的判断是"该账号余额为 0、被刷也无所谓"；后来用户确认**那个账户
+ *   里是有钱的**，公开在这份源码里等于把余额交给全网，所以清空。
+ *
+ *   ⚠️ 现在没有任何内置兜底：不配 asr.txt 时按住 ZL 会明确提示
+ *   "未配置语音服务（asr.txt）" —— 这是**正确状态**，不是坏了。
+ *   发布包里应附一份填好的 asr.txt（key_baidu= 等），别让普通用户自己猜。
+ *
  *   真正的付费 Key（对话用的那几把）**一律不进仓库**，见 .gitignore 的说明。 */
-#define ASR_BUILTIN_KEY "sk-bjeblakmrjwvqvhliqpwzpeqhrgjjzniwipuuutkpreionvq"
+#define ASR_BUILTIN_KEY ""
 
 /* 编译期白名单。**只能往这儿加**，配置文件改不了里面的 url。 */
 static const AsrDef kAsrTable[] = {
@@ -209,7 +213,7 @@ static const AsrDef kAsrTable[] = {
 };
 #define ASR_TABLE_N ((int)(sizeof kAsrTable / sizeof kAsrTable[0]))
 
-#define ASR_DEFAULT_NAME "siliconflow"
+#define ASR_DEFAULT_NAME "baidu"
 
 /* boundary 里不能有非字母数字（RFC 2046 限得死），所以是纯字母 */
 #define ASR_BOUNDARY "3dsAICONSOLEasr0"
@@ -366,6 +370,11 @@ static const char *asr_key_name(const char *nm)
  * 服务端回 401/403，而屏上会把人引向"Key 不对"，真因是"这家根本没配"。 */
 static int asr_has_builtin(const char *nm)
 {
+    /* 2026-12-04：内置 Key 已清空，这里的判断必须跟着变成"看有没有真值"。
+     * 否则空串会被当成"补上了"，g_key_refilled 自增、日志写 key=1，
+     * 实际发出去的却是一个没有 Authorization 的请求 —— 现象是 401，
+     * 而日志会把人往"Key 被拒"上引。 */
+    if (!ASR_BUILTIN_KEY[0]) return 0;
     return !nm || strcmp(nm, "siliconflow") == 0;
 }
 

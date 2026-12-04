@@ -459,13 +459,24 @@ beats "the software exhibits an anomaly" by a factor of a hundred —
 
 [MIT](LICENSE) — use it, modify it, ship it commercially. No warranty.
 
-### About the bundled speech key
+### About the speech key
 
-`ASR_BUILTIN_KEY` in `shared/asr.c` is **deliberately public**: that account has a
-zero balance and is only used for speech recognition, so abuse costs nothing.
+Speech credentials are **not compiled into the binary**. They live in
+`SD:/3ds/aiconsole/asr.txt`:
 
-**Don't "fix" it by blanking it** — that would drop "hold ZL to talk" straight
-back to "no key configured", and ordinary users wouldn't know what to set up.
+```
+provider=baidu
+key_baidu=...your API Key...
+secret_baidu=...your Secret Key...
+```
+
+The release package ships a filled-in `asr.txt`, so a normal user never has to
+write one.
+
+Earlier builds embedded a SiliconFlow key (the assumption then was that the
+account had a zero balance). That turned out to be wrong — the account does
+hold credit — and a key sitting in a public repo is a key handed to everyone,
+so it was removed on 2026-12-04.
 
 Paid chat keys never go into this repo (see `.gitignore`).
 

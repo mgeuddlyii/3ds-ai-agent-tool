@@ -11,7 +11,7 @@
 #     https://console.bce.baidu.com/ → 语音技术 → 创建应用 → 拿 API Key + Secret Key
 #   Groq：Whisper 免费 2000 次/日、8 小时音频/日、20 次/分（不用绑卡）
 #     https://console.groq.com/keys → 创建 API Key（gsk_ 开头）
-#   硅基流动：402 余额不足（已不可用）
+#   硅基流动：402 余额不足（已不可用；2026-12-04 起内置 Key 也已从源码移除）
 #   模力方舟：400 没有可用的计费资源（要钱）
 #   Azure：每月 5 小时，境内外同一套接口（见下方方案 C）
 #
