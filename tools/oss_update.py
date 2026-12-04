@@ -25,6 +25,7 @@
 
 import argparse
 import base64
+import time
 import hashlib
 import hmac
 import mimetypes
@@ -101,23 +102,73 @@ def _sign(ak, sk, verb, key, content_type="", content_md5="", date=None):
 
 
 def request(verb, key, data=None, content_type="", ak=None, sk=None):
+    """OSS 请求，**发送层用 curl**。
+
+    为什么不用 urllib（2026-12-04 实测）：这台机器上阿里云 OSS 只有 curl 能到 ——
+      · urllib 直连：WinError 10060（对方无响应，超时）
+      · urllib 走本机代理：Tunnel connection failed: 502 Bad Gateway
+      · 同一时刻 curl 直连 GET manifest.json -> 200
+    签名（V1）照旧在这里算，只是把"发出去"这一步换掉。
+    """
+    import subprocess
+    import tempfile
+
     url = "https://%s/%s" % (ENDPOINT, key)
     md5 = base64.b64encode(hashlib.md5(data).digest()).decode() if data else ""
     date, auth = _sign(ak, sk, verb, key, content_type, md5)
-    req = urllib.request.Request(url, data=data, method=verb)
-    req.add_header("Date", date)
-    req.add_header("Authorization", auth)
+
+    tmp = tempfile.gettempdir().replace("\\", "/")
+    body_f = os.path.join(tmp, "_oss_up.bin")
+    resp_f = os.path.join(tmp, "_oss_resp.bin")
+    args = ["curl", "-sS", "--max-time", "300", "-X", verb,
+            "-w", "%{http_code}", "-H", "Date: " + date,
+            # ★ Expect: 100-continue 在本机代理链上会让 OSS 只回 100 就断
+            #   （实测 HTTP 100 + 空 body），关掉它才是干净的一次 PUT。
+            "-H", "Expect:", "-H", "Authorization: " + auth]
     if content_type:
-        req.add_header("Content-Type", content_type)
+        args += ["-H", "Content-Type: " + content_type]
     if md5:
-        req.add_header("Content-MD5", md5)
+        args += ["-H", "Content-MD5: " + md5]
+    if data is not None:
+        # ★ 请求体走文件：命令行里塞几 MB 二进制在 Windows 上不可靠
+        with open(body_f, "wb") as fh:
+            fh.write(data)
+        args += ["--data-binary", "@" + body_f]
+    for stale in (resp_f,):
+        if os.path.exists(stale):
+            os.remove(stale)
+    args += ["-o", resp_f, url]
+
+    st = 0
+    for attempt in range(3):
+        try:
+            p = subprocess.run(args, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            code = (p.stdout or "").strip()
+            st = int(code) if code.isdigit() else 0
+        except Exception:                        # noqa: BLE001
+            st = 0
+            p = None
+        # 2xx 成功，或 4xx 是我们真错了（重试没用）→ 都不再试
+        if 200 <= st < 300 or (400 <= st < 500 and st != 408):
+            break
+        if attempt < 2:
+            time.sleep(2.0)
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return r.status, r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read()
-    except Exception as e:                       # noqa: BLE001
-        return 0, str(e).encode()
+        err = (p.stderr if p is not None else "") or ""
+        body = b""
+        if os.path.exists(resp_f):
+            with open(resp_f, "rb") as fh:
+                body = fh.read()
+        if st == 0 or not 200 <= st < 300:
+            body = (err or "curl failed").encode()
+        return st, body
+    finally:
+        for f in (body_f, resp_f):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
 
 
 def list_prefix(prefix, ak, sk):
