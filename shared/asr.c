@@ -51,12 +51,22 @@
  *   当时的判断是"该账号余额为 0、被刷也无所谓"；后来用户确认**那个账户
  *   里是有钱的**，公开在这份源码里等于把余额交给全网，所以清空。
  *
- *   ⚠️ 现在没有任何内置兜底：不配 asr.txt 时按住 ZL 会明确提示
- *   "未配置语音服务（asr.txt）" —— 这是**正确状态**，不是坏了。
- *   发布包里应附一份填好的 asr.txt（key_baidu= 等），别让普通用户自己猜。
+ *   ⚠️ 语音的默认凭据改由**百度**承担（见下方 ASR_BAIDU_AK/SK）：
+ *   asr.txt 一个都没有时，按住 ZL 也能说话；asr.txt 里填了就以它为准。
  *
  *   真正的付费 Key（对话用的那几把）**一律不进仓库**，见 .gitignore 的说明。 */
 #define ASR_BUILTIN_KEY ""
+
+/* ★ 2026-12-04：**百度语音的凭据内置为默认值**（用户明确要求"开放"）。
+ *   为什么敢内置：百度短语音识别是「个人 5 万次、一次性发放、不按天清零」，
+ *   不是按天算的免费额度，也不像硅基那样"账户欠 6 分就全体 402"；
+ *   被刷的后果是这 5 万次用得快，而不是产生账单或拖垮别的付费资源。
+ *   与 ASR_BUILTIN_KEY 那把硅基 Key 的关键区别就在这里 —— 那把所属账户
+ *   **有余额**，所以必须清掉；这把所属账户只有语音额度。
+ *
+ *   asr.txt 里写了 key_baidu= 的，以 asr.txt 为准（解析在 asr_reset 之后）。 */
+#define ASR_BAIDU_AK "XHEoHE2CluTX9sDRHte9EdDL"
+#define ASR_BAIDU_SK "nNZH4IKpK3l8DNrLbpYiAuNnM0CsCmyp"
 
 /* 编译期白名单。**只能往这儿加**，配置文件改不了里面的 url。 */
 static const AsrDef kAsrTable[] = {
@@ -321,6 +331,17 @@ void asr_reset(void)
     g_key_moark[0] = '\0';
     g_key_baidu[0] = '\0';
     g_secret_baidu[0] = '\0';
+    /* ★ 2026-12-04：百度凭据**预填内置值**。这是"开放"的那一半 ——
+     * 不写 asr.txt 也能按住 ZL 说话。
+     * 为什么填在这里而不是在补 Key 那支：百度的鉴权是"AK+SK 换 token"，
+     * 两步都要，而 asr_apply_key 的补 Key 逻辑只认单值 g_key。
+     * 填在 reset 里，后面 asr_apply_key 算出来的 g_key 天然就是 AK，
+     * 取 token 的分支（asr_baidu_token）也就能同时拿到 SK，不用额外接线。
+     * asr.txt 的解析在 reset 之后跑，写 key_baidu= 会覆盖这里。 */
+    if (ASR_BAIDU_AK[0] && ASR_BAIDU_SK[0]) {
+        snprintf(g_key_baidu,    sizeof g_key_baidu,    "%s", ASR_BAIDU_AK);
+        snprintf(g_secret_baidu, sizeof g_secret_baidu, "%s", ASR_BAIDU_SK);
+    }
     g_btok[0] = '\0';
     g_btok_deadline = 0;
     /* 先填内置 Key；asr.txt 若给了 key 会覆盖它（见 asr_load 的解析）。

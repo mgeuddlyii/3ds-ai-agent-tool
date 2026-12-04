@@ -461,8 +461,14 @@ beats "the software exhibits an anomaly" by a factor of a hundred —
 
 ### About the speech key
 
-Speech credentials are **not compiled into the binary**. They live in
-`SD:/3ds/aiconsole/asr.txt`:
+Voice input works out of the box: a Baidu speech credential is compiled in
+(`ASR_BAIDU_AK` / `ASR_BAIDU_SK` in `shared/asr.c`). That account holds a
+one-off **50,000-call** recognition quota — not a daily refill, and not a card
+on file — so the downside of sharing it is "the quota runs out sooner", not
+"someone gets a bill".
+
+To use your own, or if the shared quota is exhausted, drop an `asr.txt` in
+`SD:/3ds/aiconsole/` — it overrides the built-in values:
 
 ```
 provider=baidu
@@ -470,13 +476,9 @@ key_baidu=...your API Key...
 secret_baidu=...your Secret Key...
 ```
 
-The release package ships a filled-in `asr.txt`, so a normal user never has to
-write one.
-
-Earlier builds embedded a SiliconFlow key (the assumption then was that the
-account had a zero balance). That turned out to be wrong — the account does
-hold credit — and a key sitting in a public repo is a key handed to everyone,
-so it was removed on 2026-12-04.
+Earlier builds also embedded a SiliconFlow key (the assumption then was that
+the account had a zero balance). That turned out to be wrong — it does hold
+credit — so it was removed on 2026-12-04.
 
 Paid chat keys never go into this repo (see `.gitignore`).
 
