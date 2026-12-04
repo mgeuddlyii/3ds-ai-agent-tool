@@ -552,8 +552,29 @@ long hx_perform(const HxReq *req, HxSink on_body_fn, void *user,
             curl_easy_setopt(e, CURLOPT_COOKIE, "");
         }
 
-        if (req->content_type)
-            hl = curl_slist_append(hl, req->content_type);
+        if (req->content_type) {
+            /* ★ 2026-12-04：这里以前是 `curl_slist_append(hl, req->content_type)`，
+             *   直接把**值**当成一整行请求头。调用方给的都是 `audio/wav;rate=8000`
+             *   这种纯值（见 asr.c / doubao_img.c），于是发出去的是一行没有头名的
+             *   垃圾，curl 照发不误、服务端当它不存在。
+             *
+             *   后果不是"Content-Type 变成 x-www-form-urlencoded"这么明显 ——
+             *   百度那支是拿 WAV 头 + Content-Type 里的 rate 交叉校验的：
+             *   头里 8000、声明拿不到就按默认 16000 算，两边不一致，
+             *   回 `err_no=3311 PARAM_RATE_INVALID`。查了一整圈采样率，
+             *   真因却在这个拼头的地方。
+             *
+             *   multipart 那几家（moark / siliconflow）也因此一直少一个头，
+             *   只是它们的服务端对 multipart 的 Content-Type 更宽容才没露出来。 */
+            char ct[160];
+
+            if (strncmp(req->content_type, "Content-Type:", 13) == 0) {
+                hl = curl_slist_append(hl, req->content_type);   /* 已经带了，不重复加 */
+            } else {
+                snprintf(ct, sizeof ct, "Content-Type: %s", req->content_type);
+                hl = curl_slist_append(hl, ct);
+            }
+        }
 
         if (req->headers) {
             for (int i = 0; req->headers[i]; ++i)

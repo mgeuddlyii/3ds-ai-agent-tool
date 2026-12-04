@@ -2648,13 +2648,21 @@ static void render_top(void)
         }
     }
 
+    /* ★ 2026-12-04：给消息区加一层裁剪框。
+     *   最后一条超高、走"底部对齐"分支时，y 会被算到内容区上方（可能是负值），
+     *   于是开头那几行直接画进标题条 —— 真机表现是"字跑到最上面、压住 AI Agent
+     *   那一行"。行级跳过解决不了（text_draw 一次画完多行，拿不到单行机会），
+     *   裁剪框才是对的做法：内容照常往上走，只是越界的部分不落屏。 */
+    r_clip_push(&(Rect){ 0.0f, (float)W_TOP_CONTENT_Y, (float)R_TOP_W,
+                         (float)(W_TOP_CONTENT_B - W_TOP_CONTENT_Y), 0 });
     for (int i = g_scroll; i < g_count && y <= bottom; ++i)
         msg_layout(i, x, y, w, true, &y);
+    r_clip_pop();
 
-    /* 只有真的有更早消息被卷出屏幕顶时才提示 —— 底部锚定后
-     * g_scroll==0 就是全部可见，旧条件（g_scroll+1<g_count）会平白撒谎 */
-    if (g_scroll > 0)
-        w_line(x, (float)W_TOP_CONTENT_B - 16, w, S(S0157), w_c(C_SLOT_FAINT));
+    /* ★ 2026-12-04：删掉「…（上翻看更早）」这条浮层提示。
+     *   它压在内容区底部、跟着每一帧重画，读长回复时像一块擦不掉的水印；
+     *   而"上面还有内容"这件事，用户看内容被截在一半就已经知道了 ——
+     *   提示的是一个人人都会自己发现的交互，代价却是常驻遮挡。 */
 
     /* 上屏最下端 = 状态行（成功/失败/正在请求都在这里）。
      * 第二个参数曾经是「上屏读对话 · 下屏写你要说的」，已删 ——
@@ -3329,7 +3337,11 @@ static void render_bottom(void)
  *   —— 反过来说，用户在下屏翻文件时上屏滚走也是莫名其妙的行为。 */
 static void chat_stick_scroll(void)
 {
-    int  dy    = app_circle_y();
+    /* ★ 2026-12-04：**取反**。libctru 的 circlePosition.dy 是「往上推为正」，
+     *   而下面这套分支是按「dy 为负 = 上推」写的（沿用鼠标滚轮的直觉）。
+     *   两边符号相反，真机表现就是"往下推、内容却往上跑"。
+     *   在采集层改符号不行 —— app_circle_frame 是给所有屏共用的。 */
+    int  dy    = -app_circle_y();
     bool moved = (dy > STICK_DEAD) || (dy < -STICK_DEAD);
 
     if (!moved) {
