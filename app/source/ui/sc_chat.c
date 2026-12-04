@@ -1069,8 +1069,13 @@ static void do_asr(void)
     g_asr_t0   = osGetTime();
     g_asr_busy = true;
 
+    /* ★ 2026-12-04：栈从 32KB 加到 96KB。
+     *   TLS 握手 + 160KB 上行这段（mbedTLS 的 record 缓冲在栈上）深浅
+     *   跟传输量有关，32KB 在建连时够、在大包时不一定 —— 而 3DS 上
+     *   栈溢出**不报错**，只是悄悄踩坏别的东西然后线程不动了。
+     *   256MB 的机器上多给 64KB 栈是划算的保险。 */
     g_asr_th = threadCreate(asr_thread_main, NULL,
-                            32 * 1024, 0x30, -2, false);
+                            96 * 1024, 0x30, -2, false);
     if (!g_asr_th) {
         /* 线程建不出来（内存不够）→ 退回同步。宁可卡一次，也别静默不识别。 */
         g_asr_busy = false;
@@ -1087,6 +1092,29 @@ static void do_asr(void)
  * （状态行在 do_asr 里已经设成"正在识别…"，一直在那儿就说明在跑）。 */
 static void asr_poll(void)
 {
+    /* ★ 2026-12-04：**超时兜底**。
+     *
+     *   真机日志里出现过这一幕：第一次识别回了 3311（那时确实完成），
+     *   之后的几次按 ZL **连 `asr begin` 都没有** —— 说明 do_asr 被
+     *   `if (g_asr_busy) return;` 挡住了。也就是说 busy 一直没复位。
+     *
+     *   busy 只有一个地方会复位，就是这个函数；而它要等 g_asr_done。
+     *   done 是工作线程最后一句话 —— 线程要是没走到那儿（栈溢出、curl
+     *   里挂死），done 永远为 0，主线程就会在下面那个 threadJoin 上
+     *   **无限期等下去**，表现就是整屏冻住。
+     *
+     *   30 秒是所有路径里最长的两倍（换 token 12s + 上传 15s + 余量）。
+     *   超过就放弃这一轮：泄漏一个线程远好过整台机器卡死。 */
+    if (g_asr_busy && !g_asr_done &&
+        (unsigned)(osGetTime() - g_asr_t0) > 30000u) {
+        g_asr_busy = false;
+        g_asr_th   = NULL;          /* 不 join：它可能正卡在里面 */
+        app_status_set("识别超时（30 秒）· 请重试");
+        app_note("voice: asr TIMEOUT, worker abandoned");
+        vlog("asr TIMEOUT abandoned");
+        return;
+    }
+
     if (!g_asr_busy || !g_asr_done)
         return;
 
@@ -3612,6 +3640,18 @@ static void chat_handle(u32 down, u32 held)
         return;
     }
 
+    /* ★ 语音收尾的下一帧：这里必须**先于面板分支**。
+     *   g_asr_armed 是在 voice_finish 里置的，而 voice_finish 只在
+     *   "松手那一帧"跑一次；下一帧如果先撞上下面的
+     *   `if (g_tab > 0) { dockui_keys(...); return; }`，识别就永远发不出去。
+     *   键盘格（g_tab==1）正是按 ZL 说话最常用的地方，所以这条
+     *   放到这里不是"更整齐"，是"否则功能不成立"。 */
+    if (g_asr_armed) {
+        g_asr_armed = false;
+        do_asr();
+        return;
+    }
+
     /* ★ 摇杆 = 上屏滚动（见 chat_stick_scroll 上方那段）。
      *   放在这里（ZL 之后、各面板之前）的理由：
      *     ① ZL 是语音，按住期间每帧都 return —— 摇杆不该抢它的帧；
@@ -3619,9 +3659,10 @@ static void chat_handle(u32 down, u32 held)
      *        滚上屏，用户会觉得"推摇杆把别的东西也带跑了"。
      *
      * ★ 2026-12-04 用户定的分工：**摇杆只管上屏对话，下屏一律交给十字键**。
-     *   所以条件从 `g_tab <= 1` 收紧成 `g_tab == 0` —— 键盘格（1）不再滚。
-     *   在键盘格打字时上屏滚走本来就是莫名其妙的，那条放行是多余的。 */
-    if (!dockui_ime_active() && g_tab == 0)
+     *   所以这里不再看 g_tab —— 哪一格都允许滚上屏（下屏的选行本来就是
+     *   十字键在管，摇杆从来没碰过它）。唯一例外是键盘展开时：那会儿整屏
+     *   是候选字，滚上屏既没意义也容易误触。 */
+    if (!dockui_ime_active())
         chat_stick_scroll();
 
     /* ★★ 上一帧按了发送：占位消息已经画出来了，现在才真的发请求。
@@ -3793,14 +3834,14 @@ static void chat_handle(u32 down, u32 held)
         /* 落到下面那条统一的 ←/→ 切格处理 */
     }
 
-    /* 语音：**先于一切**处理。
-     * 录完的下一帧要发识别（阻塞几秒），所以这两条必须在最前面 ——
-     * 否则用户这一帧按 A 会被当成"对着空输入框发送"。 */
-    if (g_asr_armed) {
-        g_asr_armed = false;
-        do_asr();
-        return;
-    }
+    /* ★ 2026-12-04：这段**已经从面板分支后面搬到前面**（见 ZL 处理之后）。
+     *   原来它写在这里，注释还写着"必须在最前面"——但它前面就是
+     *   `if (g_tab > 0) { dockui_keys(...); return; }`。
+     *   于是用户在**键盘格**按住 ZL 说完，g_asr_armed 被置 1 之后，
+     *   主循环每一帧都在面板分支就 return 了，永远走不到 do_asr：
+     *   屏上状态行停在"正在识别…"，识别一次都没发出去，看着就是卡死。
+     *   真机日志里的证据是「stop ok」后面**没有 asr begin**。 */
+
     if (g_rec) {
         /* 每帧把新增的采样搬进来。这一步**不能跨帧攒** ——
          * 攒着不采，用户会看到"录了 2 秒只出来 0.5 秒"，而这在内层
