@@ -3454,8 +3454,8 @@ static void chat_handle(u32 down, u32 held)
     if (g_ask_opts[0]) {
         const int n = ask_opt_count();
 
-        if (down & KEY_UP)   { g_ask_sel = (g_ask_sel + n - 1) % n; return; }
-        if (down & KEY_DOWN) { g_ask_sel = (g_ask_sel + 1) % n; return; }
+        if (down & KEY_DUP)   { g_ask_sel = (g_ask_sel + n - 1) % n; return; }
+        if (down & KEY_DDOWN) { g_ask_sel = (g_ask_sel + 1) % n; return; }
         if (down & KEY_A)    { ask_choose(g_ask_sel); return; }
         if (down & KEY_B) {
             g_ask_opts[0] = '\0';
@@ -3482,8 +3482,8 @@ static void chat_handle(u32 down, u32 held)
     if (g_more_open) {
         int tx, ty;
 
-        if (down & KEY_UP)   { g_more_sel = (g_more_sel + MORE_N - 1) % MORE_N; g_more_arm = 0; return; }
-        if (down & KEY_DOWN) { g_more_sel = (g_more_sel + 1) % MORE_N;          g_more_arm = 0; return; }
+        if (down & KEY_DUP)   { g_more_sel = (g_more_sel + MORE_N - 1) % MORE_N; g_more_arm = 0; return; }
+        if (down & KEY_DDOWN) { g_more_sel = (g_more_sel + 1) % MORE_N;          g_more_arm = 0; return; }
         if (down & KEY_A)    { more_run(g_more_sel); return; }
         if (down & KEY_B)    { g_more_open = false; g_more_arm = 0; return; }
 
@@ -3659,11 +3659,12 @@ static void chat_handle(u32 down, u32 held)
      *        滚上屏，用户会觉得"推摇杆把别的东西也带跑了"。
      *
      * ★ 2026-12-04 用户定的分工：**摇杆只管上屏对话，下屏一律交给十字键**。
-     *   所以这里不再看 g_tab —— 哪一格都允许滚上屏（下屏的选行本来就是
-     *   十字键在管，摇杆从来没碰过它）。唯一例外是键盘展开时：那会儿整屏
-     *   是候选字，滚上屏既没意义也容易误触。 */
-    if (!dockui_ime_active())
-        chat_stick_scroll();
+     *   所以这里**不再有任何条件** —— 全程序只有 chat_stick_scroll 这一个
+     *   消费者读摇杆（全仓 grep app_circle_* 只有这一处，下屏面板从头到尾
+     *   没读过它）。放开条件是为了排除"某格不响应"这类误判：
+     *   无论当前在哪一格、键盘是否展开，推摇杆都且只滚上屏。
+     *   下屏的选行/翻页全部来自 KEY_DUP / KEY_DDOWN，与摇杆无关。 */
+    chat_stick_scroll();
 
     /* ★★ 上一帧按了发送：占位消息已经画出来了，现在才真的发请求。
      *
@@ -3717,7 +3718,7 @@ static void chat_handle(u32 down, u32 held)
          *
          *   A 仍归选项面板（"动作"= 把这一行的值换下一档）。
          *   UP/DOWN 也仍归它（选行）。 */
-        if (down & (KEY_UP | KEY_DOWN)) {
+        if (down & (KEY_DUP | KEY_DDOWN)) {
             dockui_keys_opt(down);
             return;
         }
@@ -3820,7 +3821,7 @@ static void chat_handle(u32 down, u32 held)
             chat_fill_phrase();
             return;
         }
-        if (!(down & (KEY_LEFT | KEY_RIGHT)) || dockui_wants_lr()) {
+        if (!(down & (KEY_DLEFT | KEY_DRIGHT)) || dockui_wants_lr()) {
             dockui_keys(g_tab - 1, down);
             /* ★ 面板可能登记了"发送"（键盘格按 Y / 点「送到对话」）。
              *   必须在这一帧就取走并发出去：面板自己不知道怎么发 ——
@@ -3986,7 +3987,7 @@ static void chat_handle(u32 down, u32 held)
      *      留着快捷键的话，同一件事有两个入口，而用户刚被要求"分工"，
      *      再留一条暗路就等于没分工。
      */
-    if (down & KEY_LEFT) {
+    if (down & KEY_DLEFT) {
         g_tab = (g_tab + CHAT_RAIL_N - 1) % CHAT_RAIL_N;
         if (g_tab == 2)
             dockui_init();          /* 项目格：重读任务表，和 L 键那条路一致 */
@@ -3996,7 +3997,7 @@ static void chat_handle(u32 down, u32 held)
         app_note("chat: dpad(L) -> %d", g_tab);
         return;
     }
-    if (down & KEY_RIGHT) {
+    if (down & KEY_DRIGHT) {
         g_tab = (g_tab + 1) % CHAT_RAIL_N;
         if (g_tab == 2)
             dockui_init();
@@ -4005,7 +4006,7 @@ static void chat_handle(u32 down, u32 held)
     }
     /* 上下交给下屏的当前格。第 0 格与面板格各有各的处理，这里统一转交 ——
      * 好处是"十字键改的是下屏"这件事只有这一处，不会再有人另开一条链。 */
-    if (down & (KEY_UP | KEY_DOWN)) {
+    if (down & (KEY_DUP | KEY_DDOWN)) {
         if (g_tab == 0)
             dockui_keys_opt(down);
         else

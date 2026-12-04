@@ -1022,19 +1022,16 @@ static void baidu_transcribe(const AsrDef *d, const void *pcm, size_t bytes,
         return;
     }
 
-    /* ★ 2026-12-04：百度这条**必须 16kHz**，不能走 8k。
+    /* ★ 2026-12-04（第三次）：**回到 16kHz，准确率优先**。
      *
-     *   11-18 时的判断是"上行是瓶颈，8k 文件减半等于等待减半"。省流量的
-     *   方向没错，但漏了一条硬约束：`dev_pid=1537`（普通话、带标点）只认
-     *   16000 —— 发 8k 过去，服务端直接回 `err_no=3311 PARAM_RATE_INVALID`，
-     *   真机表现就是"每次都识别失败"。8k 配 1537 不是"质量差一点"，是不通。
+     *   为了快，试过降到 8k（文件减半、识别从 4.3 秒掉到 2 秒多）。
+     *   真机上识别率掉得很明显 —— 用户原话「听不懂我说的话」。8k 是
+     *   电信级语音的采样率，对普通话短句本来就偏紧；省下的两秒换来
+     *   反复重说，净亏。
      *
-     *   也验证过为什么本机脚本测不出来：Content-Type 里的 rate 会被服务端
-     *   忽略，它只看 **WAV 头** 里那个采样率。所以拿 16k 音频标 rate=8000
-     *   照样成功，把问题遮得严严实实 —— 只有真机（头里真是 8k）才暴露。
-     *
-     *   代价：5 秒语音从 80KB 涨到 160KB。仍在这个上行能承受的范围内，
-     *   而且"能用"优先于"快一点"。 */
+     *   所以定在 16k：4 秒左右的等待是 3DS 上行的物理上限，认了。
+     *   这里和下面的 Content-Type rate 必须一致 —— 那是 3311 唯一的
+     *   触发条件，改一个就得改两个。 */
     wlen = baidu_wav((const s16 *)pcm, bytes / 2, g_body, sizeof g_body, 16000u);
     if (!wlen) {
         snprintf(out->err, sizeof out->err, "音频重采样失败（太长？）");
@@ -1061,10 +1058,9 @@ static void baidu_transcribe(const AsrDef *d, const void *pcm, size_t bytes,
     req.url          = url;
     req.post_raw     = g_body;
     req.post_raw_len = wlen;
-    /* ★ 2026-12-04：这里原来写的是 `rate=8000`，而 baidu_wav() 实际按
-     *   16000 重采样并写进 WAV 头 —— 声明值与数据差一倍，服务端直接回
-     *   `err_no=3311 PARAM_RATE_INVALID`（真机就是这个报错）。
-     *   两处必须一致：改采样率就同时改这里，别再只改一边。 */
+    /* ★ 2026-12-04：这行曾经是 `rate=8000` 而音频按 16000 重采样，
+     *   声明与数据差一倍 -> `err_no=3311 PARAM_RATE_INVALID`。
+     *   现在两边统一 16000，改采样率时务必同步改这里。 */
     req.content_type = "audio/wav;rate=16000";
     req.timeout_s    = 15;
     req.follow       = false;

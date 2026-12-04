@@ -543,8 +543,26 @@ ActionId actions_parse(const char *reply, char *clean, size_t clean_cap,
 none:
     if (out)
         out->id = ACT_NONE;
-    if (clean && clean_cap)
-        snprintf(clean, clean_cap, "%s", reply);
+    if (clean && clean_cap) {
+        /* ★ 2026-12-04：**残缺的动作标记不能显示给用户**。
+         *
+         *   真机现象：让它装个游戏，回复正文说到"我先看看你的 pkgs/ 里
+         *   有什么包"就停住，后面挂着一个光秃秃的 `[[ACT:` —— 那是内部
+         *   协议漏到屏幕上了。成因是模型在那之后就结束了（服务端截断，
+         *   或者它把 [[ACT: 当成工具调用、停下来等一个不存在的返回），
+         *   于是 MARK_END / MARK_CLOSE 都没出现，这里走 none 分支，
+         *   而原来这个分支把**整串原文**塞回 clean。
+         *
+         *   现在只要出现 MARK_OPEN，就从它那里切断：前面的成句照常显示，
+         *   协议残片不落地。宁可少半行，也不要让人看见 "[[ACT:"。 */
+        const char *cut = strstr(reply, MARK_OPEN);
+        size_t      n   = cut ? (size_t)(cut - reply) : strlen(reply);
+
+        if (n >= clean_cap)
+            n = clean_cap - 1;
+        memcpy(clean, reply, n);
+        clean[n] = '\0';
+    }
     return ACT_NONE;
 }
 
