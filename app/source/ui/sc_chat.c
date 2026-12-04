@@ -993,6 +993,25 @@ static void asr_apply(const AsrResult *src, size_t n)
         app_note("voice: fail http=%ld body=%d model_len=%d clamped=%d %s",
                  r.http, asr_last_body_len(), asr_last_model_len(),
                  asr_last_clamped(), r.err);
+
+        /* ★ 2026-12-04：失败当场落盘一份独立证据。
+         *
+         *   为什么不能只靠 app_note：它是写进 status.txt 的备注区，而
+         *   status.txt **只在正常退出时整体落盘**。真机"语音失败 + 卡死 +
+         *   长按电源强退"之后，status.txt 是 0 字节 —— 现场一点证据都不剩，
+         *   上一轮就是这样，只能靠猜。
+         *
+         *   所以这里单独写 asr_last.txt：一失败就落，不看退出流程，
+         *   也不去动 status.txt 的字段（frames 那些还是退出时那份为准）。 */
+        {
+            FILE *af = fopen("sdmc:/3ds/aiconsole/asr_last.txt", "wb");
+            if (af) {
+                fprintf(af, "http=%ld body_len=%d model_len=%d clamped=%d\nerr=%s\n",
+                        r.http, asr_last_body_len(), asr_last_model_len(),
+                        asr_last_clamped(), r.err);
+                fclose(af);
+            }
+        }
     }
 }
 
@@ -3596,11 +3615,13 @@ static void chat_handle(u32 down, u32 held)
     /* ★ 摇杆 = 上屏滚动（见 chat_stick_scroll 上方那段）。
      *   放在这里（ZL 之后、各面板之前）的理由：
      *     ① ZL 是语音，按住期间每帧都 return —— 摇杆不该抢它的帧；
-     *     ② 面板格（键盘/项目/文件/浏览）要自己吃上下键，摇杆在那些格
-     *        里不该动上屏，所以判在 g_tab == 0 之前但**只对第 0 格与
-     *        键盘格生效**（那两格看对话最多）。
-     *   键盘展开时不生效：那时整屏是候选字，滚动上屏没有意义。 */
-    if (!dockui_ime_active() && g_tab <= 1)
+     *     ② 面板格（键盘/项目/文件/浏览）有自己的十字键选行，摇杆在那里
+     *        滚上屏，用户会觉得"推摇杆把别的东西也带跑了"。
+     *
+     * ★ 2026-12-04 用户定的分工：**摇杆只管上屏对话，下屏一律交给十字键**。
+     *   所以条件从 `g_tab <= 1` 收紧成 `g_tab == 0` —— 键盘格（1）不再滚。
+     *   在键盘格打字时上屏滚走本来就是莫名其妙的，那条放行是多余的。 */
+    if (!dockui_ime_active() && g_tab == 0)
         chat_stick_scroll();
 
     /* ★★ 上一帧按了发送：占位消息已经画出来了，现在才真的发请求。

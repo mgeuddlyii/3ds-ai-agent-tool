@@ -27,6 +27,26 @@ static int      s_n_cand;
 static char     s_cand[MAX_CAND][CAND_SZ];
 static char     s_tmp[CAND_SZ];
 
+/* ★ 2026-12-04：候选**按需重建**。
+ *
+ *   原来 ime_cand_count() 每次调用都跑一遍 build_cands()，而界面一帧里
+ *   会问它两三次（渲染一次、触摸命中一次、按键一次）。build_cands 又是
+ *   O(音节数 × 6 × 音节表条数) 的线性搜索 —— 表里 400 多条，拼音打到
+ *   第 4 个音节时一帧就是上万次 memcmp。真机反馈"打超过三个字就卡"，
+ *   方向就在这里：不是死循环，是把每帧的余量全吃掉了。
+ *
+ *   输入串没变就没必要重算 —— 用 s_dirty 记住"要不要重建"。
+ *   置位的三个地方就是**唯一会改动 s_in 的三个函数**，别处不用管。 */
+static bool     s_dirty = true;
+
+void ime_reset(void)
+{
+    s_in[0] = '\0';
+    s_len = 0;
+    s_n_cand = 0;
+    s_dirty = true;
+}
+
 /* ---- 表访问 ---- */
 
 static int syl_n(void)
@@ -83,13 +103,6 @@ bool ime_ready(void)
 
 /* ---- 输入缓冲 ---- */
 
-void ime_reset(void)
-{
-    s_in[0] = '\0';
-    s_len = 0;
-    s_n_cand = 0;
-}
-
 bool ime_push(char c)
 {
     if (!ime_ready())
@@ -103,13 +116,16 @@ bool ime_push(char c)
 
     s_in[s_len++] = c;
     s_in[s_len] = '\0';
+    s_dirty = true;
     return true;
 }
 
 void ime_backspace(void)
 {
-    if (s_len > 0)
+    if (s_len > 0) {
         s_in[--s_len] = '\0';
+        s_dirty = true;
+    }
 }
 
 const char *ime_input(void)
@@ -229,7 +245,10 @@ static void build_cands(void)
 
 int ime_cand_count(void)
 {
-    build_cands();
+    if (s_dirty) {
+        build_cands();
+        s_dirty = false;
+    }
     return s_n_cand;
 }
 
