@@ -449,6 +449,24 @@ def main():
                   "（只差顺序时 `verify_vocab.py --fix` 可自动修）")
             return 1
 
+    # ★★ 2026-12-04：查「变参格式化调用的实参个数」。
+    #
+    # 真机事故：sc_pickapi.c 里 `app_status_set(S(S0954));` 而 S0954 是
+    # 「「%s」→ %s / %s」—— 三个占位符零个实参，vsnprintf 把栈上垃圾当指针
+    # 解引用，**按 A 选模型必崩**。编译器一句警告都不会给（格式串不是字面量，
+    # -Wformat 管不到），check_i18n.py 只管"中英占位符一样多"，也漏它。
+    # 判据与自检见 tools/check_uistr_args.py 的文件头。
+    argchk = os.path.join(ROOT, "tools", "check_uistr_args.py")
+    if os.path.exists(argchk):
+        r = subprocess.run([TOOL_PY, argchk], capture_output=True, text=True,
+                           errors="replace")
+        out = (r.stdout or "").strip()
+        if out:
+            print(out, flush=True)
+        if r.returncode != 0:
+            print("FAILED: 有格式化调用少给了实参 —— 真机上必崩，先别编译")
+            return 1
+
     # ★ 先跑文案判据，再生成表。
     # check_i18n.py 查的是"机器能查、眼睛查不了"的三件事：
     # 格式占位符中英一致（少一个 %s 在 3DS 上就是读越界）、

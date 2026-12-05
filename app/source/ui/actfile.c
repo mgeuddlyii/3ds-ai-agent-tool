@@ -32,12 +32,43 @@
 
 #define TRASH_DIR "sdmc:/3ds/aiconsole/out/.trash"
 
-/* 拼 out/<name>。name 已过 name_ok（无 / \ : ..），
- * 这里再核一次前缀：两道独立的防线，不靠同一处判断。 */
+/* 名字 → 真实路径。
+ *
+ *   两种形态（2026-12-04，与 actions.c 的 file_name_ok 同一套口径）：
+ *     · 纯文件名            → out/<name>，与以前完全一样；
+ *     · sdmc:/ 开头的绝对路径 → 原样用（等级已在 actions 层验过，
+ *                              这里只做"是不是 SD 卡"的兜底）。
+ *
+ *   ⚠️ 校验在 actions_check_fileop 里做，这里**不重复判等级** ——
+ *   重复判等于把同一条规则写两遍，改一处忘一处就是洞。
+ *   这里只保证"拼出来的东西没跑出 sdmc:/"。 */
 static bool out_path(const char *name, char *out, size_t cap)
 {
-    int n = snprintf(out, cap, "%s/%s", actions_dir(), name ? name : "");
+    int n;
+
+    if (actions_name_is_abs(name)) {
+        n = snprintf(out, cap, "%s", name);
+        return n > 0 && n < (int)cap && actions_name_is_abs(out);
+    }
+    n = snprintf(out, cap, "%s/%s", actions_dir(), name ? name : "");
     return n > 0 && n < (int)cap;
+}
+
+/* 只取路径的最后一段（给回收站里的目标名用）。
+ *
+ *   越界删除时 name 是完整路径，直接拿去拼 TRASH_DIR 会拼出
+ *   ".../.trash/sdmc:/DCIM/x.txt_2026..." —— 名字里有 ':' 和 '/'，
+ *   FAT 上直接失败，用户看到的是"删不掉"，而原文件其实还在。 */
+static const char *base_name(const char *p)
+{
+    const char *s = p;
+
+    if (!p)
+        return "";
+    for (const char *q = p; *q; ++q)
+        if (*q == '/')
+            s = q + 1;
+    return s;
 }
 
 bool actfile_delete(const char *name, char *msg, size_t cap)
@@ -75,7 +106,8 @@ bool actfile_delete(const char *name, char *msg, size_t cap)
         for (char *q = stamp; *q; ++q)
             if (*q == ':' || *q == ' ' || *q == '-')
                 *q = '_';
-        n = snprintf(dst, sizeof dst, "%s/%s_%s", TRASH_DIR, name, stamp);
+        n = snprintf(dst, sizeof dst, "%s/%s_%s", TRASH_DIR, base_name(name),
+                     stamp);
     }
     if (n < 0 || n >= (int)sizeof dst) {
         snprintf(msg, cap, "%s", S(S0006));

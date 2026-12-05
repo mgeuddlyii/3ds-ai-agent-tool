@@ -50,6 +50,7 @@
 #include "provider.h"
 #include "actions.h"
 #include "keystore.h"
+#include "actfile.h"
 
 /* ------------------------------------------------------------------ 布局 */
 
@@ -280,6 +281,19 @@ static void open_doc(const char *name)
 
 /* 删到 .trash 而不是真删 —— 与 file.delete 动作同一个语义：
  * 用户点错了还能从电脑上捞回来。 */
+/* ★★ 2026-12-04：给用户一个**自己就能点**的清空回收站。
+ *
+ *   之前回收站只能靠 AI 请求 trash.purge 才清得掉 —— 用户想清的时候
+ *   没有任何入口，只能来问我。而"沙箱回收站满了"这句话模型还会自己
+ *   瞎编（代码里**根本没有容量上限这回事**，见下方注释）。
+ *
+ *   两步：第一次 SELECT 只提示、第二次才真删。
+ *   为什么一定要两步：这个动作**没有副本可退**，而"回收站"三个字本身
+ *   就让人以为删了还能捞回来。和 file.delete 的上膛是同一条规矩。
+ *
+ *   ⚠️ 状态只活在这一屏的按键帧里：按任何别的键、或离开面板都会清掉。 */
+static bool g_purge_armed;
+
 static void trash_file(const char *name)
 {
     char src[192], dst[192];
@@ -318,6 +332,10 @@ static void trash_file(const char *name)
  *   ② 当前上屏显示的可能正是被删那个项目的内容，删完必须重载。
  *   这两件事只要漏一处，表现都是"数据错了但不报错"，比崩溃难查得多。
  *   所以只留这一个入口：谁想删任务都走这里，不许直接调 projects_remove。 */
+/* 定义在下面（它要用 projects_select / chat_reload_project 等）；
+ * proj_remove 删完要重载，所以先声明。 */
+static void apply_project(int i);
+
 static void proj_remove(int i)
 {
     int total = projects_count();
@@ -346,6 +364,20 @@ static void proj_remove(int i)
         --g_sel;
     if (g_sel >= projects_count())
         g_sel = projects_count() - 1;
+
+    /* ★★ 2026-12-05：**删完必须重载一次当前项目**（B-24）。
+     *
+     *   projects_remove 已经把 s_active 跟着修好了（删掉上面的那一条时
+     *   活动项序号要前移），但那只改了"指向谁"，没改"用着谁"：
+     *   配置里的 provider/model 还是删之前那份，屏上的历史也还是旧的。
+     *   不重载的话，用户看到的是"高亮在丙、模型是乙的、消息写进丙"。
+     *
+     *   走 apply_project 而不是只调 chat_reload_project：它两件事都做
+     *   （写配置 + 让对话屏换历史），而且"当前项目"的唯一入口就是它。
+     *   状态行放在最后写，覆盖掉 apply_project 那句"当前项目：…" ——
+     *   用户刚按的是删除，屏上该先说"删掉了"。 */
+    apply_project(projects_active());
+
     app_status_set("已删除（当前 %d 个）", projects_count());
 }
 
@@ -2049,6 +2081,26 @@ void dockui_keys(int panel, u32 down)
     }
 
     case PANEL_FILE:
+        /* 清空回收站：SELECT 两步。见 g_purge_armed 的注释。
+         * 文案刻意短（状态行只有 384px）：S0017/S0018 那种整句
+         * 放进来会直接撑爆版面，护栏会报 "467px > 384px"。 */
+        if (down && !(down & KEY_SELECT))
+            g_purge_armed = false;       /* 按了别的键 = 放弃这次清空 */
+        if (down & KEY_SELECT) {
+            char msg[192];
+
+            if (!g_purge_armed) {
+                g_purge_armed = true;
+                app_status_set("再按 SELECT 永久清空回收站");
+            } else {
+                g_purge_armed = false;
+                actfile_trash_purge(msg, sizeof msg);
+                /* 不直接显示 msg：那是给对话流看的整句，
+                 * 状态行放不下。这里只报个数。 */
+                app_status_set("已清空回收站");
+            }
+            return;
+        }
         if (down & KEY_Y) { scan_files(); app_status_set("已刷新：%d 个文件", g_fn); return; }
         if (g_fn == 0) return;
         if (down & KEY_UP)   { g_sel = (g_sel > 0) ? g_sel - 1 : g_fn - 1; return; }

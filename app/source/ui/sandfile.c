@@ -48,6 +48,14 @@
  * 而漏改的后果是"校验放行的目录"和"实际打开的目录"不是同一个。 */
 static bool subdir_path(const char *sub, char *out, size_t cap)
 {
+    /* ★ 2026-12-04：绝对路径（sdmc:/ 开头）按等级放行 ——
+     *   与 file.write 同一套口径，见 actions.c 的 abs_path_ok。
+     *   这里**不重复判等级**（校验在 actions_check_readonly 里已经做过），
+     *   只做"别跑出 SD 卡"这一道兜底。 */
+    if (actions_name_is_abs(sub)) {
+        int n = snprintf(out, cap, "%s", sub);
+        return n > 0 && n < (int)cap && actions_name_is_abs(out);
+    }
     if (!sub || !*sub || !strcmp(sub, "...")) {
         snprintf(out, cap, "%s", ACT_ROOT);
         return true;
@@ -155,16 +163,25 @@ bool sandfile_read(const char *name, long from, char *out, size_t cap)
         return false;
     out[0] = '\0';
 
-    /* name 已在 actions_check_readonly() 里过 name_ok（无 / \ : ..），
-     * 这里再核一次前缀：两道独立的防线，不靠同一处判断。 */
-    n = snprintf(path, sizeof path, "%s/%s", actions_dir(), name ? name : "");
-    if (n < 0 || n >= (int)sizeof path) {
-        snprintf(out, cap, "%s", S(S0004));
-        return false;
-    }
-    if (strncmp(path, actions_dir(), strlen(actions_dir())) != 0) {
-        snprintf(out, cap, S(S0049));
-        return false;
+    /* 两种形态（与 actfile.c 的 out_path 同一口径）：
+     *   纯文件名 → out/<name>；sdmc:/ 开头 → 原样读（等级已在 actions 层验过）。
+     * 无论哪一种，结尾都要核一次"没跑出 sdmc:/"—— 这是最后一道。 */
+    if (actions_name_is_abs(name)) {
+        n = snprintf(path, sizeof path, "%s", name);
+        if (n < 0 || n >= (int)sizeof path || !actions_name_is_abs(path)) {
+            snprintf(out, cap, "%s", S(S0004));
+            return false;
+        }
+    } else {
+        n = snprintf(path, sizeof path, "%s/%s", actions_dir(), name ? name : "");
+        if (n < 0 || n >= (int)sizeof path) {
+            snprintf(out, cap, "%s", S(S0004));
+            return false;
+        }
+        if (strncmp(path, actions_dir(), strlen(actions_dir())) != 0) {
+            snprintf(out, cap, "%s", S(S0049));
+            return false;
+        }
     }
 
     f = fopen(path, "rb");

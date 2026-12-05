@@ -51,6 +51,19 @@ static ActionReq g_req;
 static bool      g_have;
 static bool      g_done;
 
+/* ★ 2026-12-04：执行完之后**自动退回**对话屏的倒计时（帧）。
+ *
+ *   原来 g_done 之后必须再按一次 A/B 才 pop。真机上这一段是这么过的：
+ *   点「允许」→ 动作跑完 → 屏上出现结果 → 用户不知道还要再点一下，
+ *   于是愣在那儿等"下一步"，而下一步（自动续跑）正卡在这次 pop 后面。
+ *   用户的原话是"我回去的时候直接卡死了"—— 那次他确实按了，但很多人会等。
+ *
+ *   2 秒够读完那句结果（同样一句也会作为一条记录进对话列表），
+ *   按任何键仍然立刻返回，不会抢人的操作。 */
+#define CFM_AUTO_BACK_FRAMES 120
+
+static int       g_done_frames;
+
 /* 二次确认的"上膛"状态。0 = 未上膛，1 = 已上膛（再来一次 A 才真执行）。
  * 只给 actions_needs_double_confirm() 登记过的动作用。 */
 static int       g_armed;
@@ -118,10 +131,39 @@ static void confirm_enter(void)
 {
     const ActionReq *req = actions_pending();
 
-    g_focus     = 0;              /* 安全默认：拒绝 */
+    /* ★★ 2026-12-04：默认焦点从「拒绝」改成「允许」。
+     *
+     *   原来这里写的是"安全默认：拒绝"，代价是一次真实的误操作：
+     *   模型在回复里教用户"请按 A 允许"，用户按 A —— 而 A 作用于**焦点**，
+     *   焦点正停在拒绝上，于是动作被拒绝、屏一退，什么都没执行。
+     *   真机日志（boot.log）留下的证据就是这一串：http done →
+     *   右 → 左 → A → chat_enter（=确认屏被退掉了）。用户以为自己按了允许，
+     *   实际上按了拒绝，而模型那边永远等不到结果。
+     *
+     *   安全本来就不该靠"默认指向否"来实现：
+     *   · 不可逆动作（trash.purge）有上膛，第一次 A 只上膛、焦点被打回拒绝，
+     *     必须再按右键回允许才执行 —— 连按两下 A 不会真跑；
+     *   · `can_allow()` 那道闸照旧挡着不该跑的动作。
+     *   所以默认指向允许，既符合模型教给用户的话，也不会让误触真的执行。 */
+    g_focus     = 1;
     g_done      = false;
+    g_done_frames = 0;
     g_result[0] = '\0';
     g_have      = (req != NULL);
+
+    /* ★★ 2026-12-05：**每次进屏都必须拆掉上膛**（B-22）。
+     *
+     *   原来 g_armed 只在两处清零：焦点移回拒绝、执行完。而
+     *   `confirm_enter` 和 `do_deny`（B 键/点拒绝）都不碰它 —— 于是
+     *   这样一条序列能绕过整个"两道式确认"：
+     *     ① trash.purge → 按 A（上膛）→ ② 按 B 退出 → ③ 再来一个
+     *     trash.purge，屏一开焦点就在「允许」，**一次 A 直接永久删除**。
+     *
+     *   上膛的语义是"这一次、这一个动作、我刚按过第一下"，
+     *   跨屏存活就变成了"这台机器上曾经按过第一下"——那已经不是上膛。
+     *   放在 enter 里而不是 do_deny 里：任何一条离开路径（B、触摸拒绝、
+     *   自动返回、异常退出）都覆盖得到，不用逐个补。 */
+    g_armed     = 0;
     g_result_stored = false;      /* 每进一次确认屏都从"还没给模型留话"起算 */
 
     if (req)
@@ -469,7 +511,15 @@ static void render_top(void)
     y = w_kv(x, y, 104, S(S0229), line,
              w_c(C_SLOT_MUTED), w_c(C_SLOT_FG), TEXT_LINE_H);
 
-    snprintf(line, sizeof line, "SD:/3ds/aiconsole/out/%s", g_req.name);
+    /* ★ 越界写时必须是**真实路径**（2026-12-04）。
+     *   原来不管什么情况都拼 "SD:/3ds/aiconsole/out/<name>"，
+     *   而等级放开之后 name 可能就是 sdmc:/DCIM/x.txt ——
+     *   那一行会把落点写得完全不对，等于让用户盲签一份地址错的单子。
+     *   确认屏是动作执行前**唯一**能核对的地方，这里不能有一句是猜的。 */
+    if (actions_req_outside(&g_req))
+        snprintf(line, sizeof line, "%s", g_req.name);
+    else
+        snprintf(line, sizeof line, "SD:/3ds/aiconsole/out/%s", g_req.name);
     y = w_kv(x, y, 104, S(S0200), line,
              w_c(C_SLOT_MUTED), w_c(C_SLOT_MUTED), TEXT_LINE_H);
 
@@ -614,6 +664,11 @@ static void do_run(void)
 {
     char msg[192];
     bool ok;
+
+    /* 执行前再刷一次等级：确认屏可能是几分钟前弹出来的，期间用户进设置
+     * 把等级调低/调高了。执行这一刻的等级才算数 —— 否则"我看着 L3 按的允许，
+     * 结果按 L5 执行"或者反过来，两种都不可接受。 */
+    actions_set_level(app_cfg()->security.current_level);
 
     if (actions_is_setting(g_req.id)) {
         char value[32];
@@ -761,6 +816,16 @@ static void do_run(void)
                  ok ? S(S0254) : S(S0256), actions_verb(g_req.id), msg);
         app_act_event_set(ev);
     }
+
+    /* ★ 叫对话屏接着跑一轮（2026-12-04）。
+     *
+     *   结果已经 store_result 进回灌缓冲，但那份东西要**发一次请求**才会
+     *   拼进 system 消息 —— 不叫这一声，模型永远看不到结果，多步任务
+     *   就在这一步断掉（用户看到的正是"它说了一会儿话之后就不回了"）。
+     *
+     *   **失败也续**：失败那句话同样是模型需要的信息（它得改写法或换动作），
+     *   只在不续的时候留在缓冲里，等于什么都没发生。 */
+    app_auto_continue_set(true);
 }
 
 static void do_deny(void)
@@ -790,6 +855,11 @@ static void do_deny(void)
     }
 
     app_note("action: %s denied", actions_verb(g_req.id));
+
+    /* 拒绝也续跑：上面那句"用户拒绝了……换一条路"就是写给模型看的，
+     * 不发出去它读不到 —— 于是它只会原地再发一遍同一个动作，
+     * 而手册 §3 那条决策树看着像没生效。 */
+    app_auto_continue_set(true);
     app_pop();
 }
 
@@ -806,7 +876,7 @@ static void do_confirm_key(void)
     /* 不可逆动作：第一次只是**上膛**，并把焦点打回"拒绝"。
      * 打回焦点是关键 —— 上膛之后焦点还留在"允许"上的话，
      * 用户顺手再按一下就等于确认生效了。 */
-    if (actions_needs_double_confirm(g_req.id) && g_armed < 2) {
+    if (actions_req_double(&g_req) && g_armed < 2) {
         g_armed++;
         if (g_armed == 1) {
             g_focus = 0;
@@ -824,6 +894,14 @@ static void confirm_handle(u32 down, u32 held)
 
     if (g_done || !can_allow()) {
         if (down & (KEY_A | KEY_B)) {
+            app_pop();
+            return;
+        }
+        /* 已经跑完了：没人按键就自己退回对话屏（见 CFM_AUTO_BACK_FRAMES）。
+         * 退回之后对话屏会接着发下一轮 —— 那一轮正是"把结果交给模型"的
+         * 唯一通路，所以这里卡住 = 整个多步任务卡住。 */
+        if (g_done && ++g_done_frames >= CFM_AUTO_BACK_FRAMES) {
+            app_note("confirm: auto back after %d frames", g_done_frames);
             app_pop();
             return;
         }

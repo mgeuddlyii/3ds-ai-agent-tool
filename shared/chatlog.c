@@ -132,7 +132,12 @@ void chatlog_set_slot(const char *slot)
 {
     /* 老路径用过的槽名不算"变" —— 两者都指向 chat.json 时不必重算 */
     if (!slot) slot = "";
-    if (strncmp(g_slot, slot, sizeof g_slot) == 0)
+    /* ★ 2026-12-05：sizeof g_slot 当长度是错的口径（B-36）——
+     *   那是**容器容量**，不是"槽名长度"。槽名恰好 24 字节且没终止符时，
+     *   它会拿读到的 24 字节跟 g_slot 比，把一个不同的槽判成相同，
+     *   于是**切了槽却不重算路径**，历史继续写进上一个槽的文件。
+     *   g_slot 由 snprintf 写，一定是 NUL 终止的，直接 strcmp 就是正确语义。 */
+    if (strcmp(g_slot, slot) == 0)
         return;
     snprintf(g_slot, sizeof g_slot, "%s", slot);
     g_path[0] = '\0';               /* 下次 cur_path() 重算 */

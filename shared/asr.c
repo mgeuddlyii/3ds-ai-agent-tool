@@ -1062,7 +1062,10 @@ static void baidu_transcribe(const AsrDef *d, const void *pcm, size_t bytes,
      *   声明与数据差一倍 -> `err_no=3311 PARAM_RATE_INVALID`。
      *   现在两边统一 16000，改采样率时务必同步改这里。 */
     req.content_type = "audio/wav;rate=16000";
-    req.timeout_s    = 15;
+    /* ★ 2026-12-04：录音上限 5s→12s，上传量跟着涨到 ~384KB。
+     *   实测上行约 50 KB/s，8 秒左右才传得完，15 秒不够（会以 -28 收场，
+     *   用户看到的是"识别失败"，其实是没传完就超时了）。 */
+    req.timeout_s    = 30;
     req.follow       = false;
     req.add_cookies  = false;
     req.persist      = true;
@@ -1211,7 +1214,7 @@ static void azure_transcribe(const AsrDef *d, const void *pcm, size_t bytes,
     req.post_raw_len = wlen;
     req.content_type = "audio/wav; codecs=audio/pcm; samplerate=16000";
     req.headers      = hdrs;
-    req.timeout_s    = 15;
+    req.timeout_s    = 30;          /* 同上：12 秒音频上传需要更长的窗口 */
     req.follow       = false;
     req.add_cookies  = false;
     req.persist      = true;

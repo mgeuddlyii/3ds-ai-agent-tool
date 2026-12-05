@@ -270,6 +270,24 @@ static int ctx_pick_start(const ChatTurn *turns, int n_all, size_t base,
     return start;
 }
 
+/* ★ 2026-12-04：服务端联网搜索工具（见 provider.h 的 web 字段）。
+ *
+ * 用户原话："为什么它不能联网搜索呢？它 API 原生就支持。"——对，是我们
+ * 没把这段字段发出去，模型于是老老实实回答"我没有搜索能力"。
+ *
+ * 声明之后**由服务端自己决定要不要搜、搜完继续生成**，设备侧不用发
+ * 第二个请求，也不用给它加动作白名单 —— 它拿到的仍然是一段普通正文。
+ * 代价是按次计费（$0.75/千次），且只在模型判断需要时才用。
+ *
+ * ⚠️ 不能同时发 `tool_choice` 指定这几个工具，官方注明会 400
+ *   （要不要搜由模型判断）。所以这里只发 tools，一个字段都不多给。 */
+static const char *web_tools_json(const ProviderDef *p)
+{
+    if (!p || !p->web)
+        return "";
+    return ",\"tools\":[{\"type\":\"deepseek_web_search\"}]";
+}
+
 static void build_request(const ProviderDef *p, const char *model,
                           const ChatCtx *ctx, const char *user_text, bool stream,
                           int thinking)
@@ -323,8 +341,8 @@ static void build_request(const ProviderDef *p, const char *model,
 
     snprintf(req_body + (o < sizeof req_body ? o : sizeof req_body - 1),
              sizeof req_body - (o < sizeof req_body ? o : sizeof req_body - 1),
-             "\"}],\"stream\":%s%s}", stream ? "true" : "false",
-             thinking_json(p, thinking));
+             "\"}],\"stream\":%s%s%s}", stream ? "true" : "false",
+             thinking_json(p, thinking), web_tools_json(p));
 
     /* ---- 记账：上一条真实请求有多大、有没有被截断 ----
      * 给对话页那个环当"实际值"用。环本身是**预估**（发送前就得画出来），
@@ -940,6 +958,7 @@ static bool demo_stream(const char *user_text, const ChatCtx *ctx,
 
             if (on_delta && !on_delta(piece, true, user)) {
                 out->http_code = 200;   /* 叫停不是失败 */
+                out->stopped   = true;  /* ★ 但要如实说"是被叫停的"（B-23） */
                 return tn > 0;
             }
             svcSleepThread(70000000LL);
@@ -961,6 +980,7 @@ static bool demo_stream(const char *user_text, const ChatCtx *ctx,
         /* 正文：reasoning=false。演示的思考段已经在上面那一支吐完了。 */
         if (on_delta && !on_delta(piece, false, user)) {
             out->http_code = 200;       /* 叫停不是失败：已收到的部分算数 */
+            out->stopped   = true;      /* ★ 同上（B-23）：演示路径也叫停 */
             return total > 0;
         }
 
@@ -1057,6 +1077,32 @@ static size_t sink_peek(const char *data, size_t len, void *user)
     return w->inner ? w->inner(data, len, w->user) : len;
 }
 
+/* ★★ 请求期间的心跳钩子（2026-12-04）。
+ *
+ * 界面上"发出去之后就不能滚动、看着像卡死"的根因就在这条链上：
+ * 一次聊天请求阻塞主循环几十秒，`hidScanInput()` 一次都不跑。
+ * 传输层给了 `on_tick`（curl 的 progress 回调，**没数据时也会调**），
+ * 这里把它转成一个"由界面注册"的函数指针 —— 这样 chatapi 不用知道
+ * 摇杆、渲染、取消这些东西，界面也不用把回调塞进每一条请求。
+ *
+ * 只允许有一个注册者（就是对话屏）。多个人抢同一个钩子，
+ * 最早那个会被静默顶掉 —— 所以这里不做"列表"，见设置处。
+ * 返回 false = 中止传输（用户按了停止）。 */
+static bool (*g_tick)(void *user);
+static void  *g_tick_user;
+
+void chat_set_tick(bool (*fn)(void *user), void *user)
+{
+    g_tick      = fn;
+    g_tick_user = user;
+}
+
+static bool chat_tick_bridge(void *sink_user)
+{
+    (void)sink_user;                 /* 心属于界面，不属于某个 sink */
+    return g_tick ? g_tick(g_tick_user) : true;
+}
+
 static bool open_and_send(const ProviderDef *p, const char *model,
                           const char *apikey, const ChatCtx *chat_ctx,
                           const char *user_text, int thinking,
@@ -1106,6 +1152,9 @@ static bool open_and_send(const ProviderDef *p, const char *model,
      * （见 httpx.h 里 persist 那段）。语音那边才需要复用。 */
     req.persist     = false;
     req.buf_size    = 0;
+    /* 心跳只在流式这条路挂：非流式请求短、也不需要边收边画。
+     * 挂了反而多一次跨层调用（理由见 HxReq.on_tick）。 */
+    req.on_tick     = stream ? chat_tick_bridge : NULL;
 
     err[0]    = '\0';
     g_peek[0] = '\0';
@@ -1158,6 +1207,7 @@ bool chat_completion(const char *provider_name, const char *model,
     /* ★ 必须每轮清：`res` 在界面层是 **static**（sc_chat.c:809），
      * 不清的话上一轮的思考内容会挂在下一轮上 —— 用户关了档位也在看上一轮的思考。 */
     out->reasoning[0] = '\0';
+    out->stopped      = false;      /* 非流式不会被叫停，但 res 是 static */
 
     /* 演示 provider → 不发请求。判据是 **offline 字段**，不是"网址为空"。
      * ⚠️ 2026-10-16 改：以前判"base_url 为空"，但**自定义服务商**在用户
@@ -1334,6 +1384,7 @@ bool chat_completion_stream(const char *provider_name, const char *model,
     out->error[0] = '\0';
     out->reply[0] = '\0';
     out->reasoning[0] = '\0';      /* 同上：res 是 static，必须每轮清 */
+    out->stopped   = false;         /* ★ 同上：上一轮的"被叫停"绝不能漏到这一轮 */
 
     /* 演示 provider → 不发请求，走内置剧本。判据是 offline 字段（同上）。
      * 回调链路与真实流式完全一致，所以 UI 那半边照样被完整地跑一遍。 */
@@ -1397,10 +1448,15 @@ bool chat_completion_stream(const char *provider_name, const char *model,
                                    thinking, true, sink_sse, &ss, out);
 
         /* 用户在界面上叫停：sink 返回 0 让 curl 主动断开，hx_perform
-         * 于是回一个负值。这不是失败 —— 收多少算多少。 */
+         * 于是回一个负值。这不是失败 —— 收多少算多少。
+         *
+         * ★★ 2026-12-05：**不再伪造 http_code = 200**（B-30）。
+         *   保留真实负值，另用 out->stopped 表达"被叫停"。
+         *   原来的 200 让验收脚本按"成功"判绿，抓不到中断；
+         *   界面上也显示成"HTTP 200 + N 字节"，看着像一次正常完成的短回复。 */
         if (!ok && dc.stop) {
             ok             = true;
-            out->http_code = 200;
+            out->stopped   = true;
             out->error[0]  = '\0';
         }
         if (!ok)
@@ -1409,8 +1465,14 @@ bool chat_completion_stream(const char *provider_name, const char *model,
 
     /* 一个字符都没收到 → 这条路没走通，让调用方退回非流式。
      * 注意：真的回一个空回复（比如模型拒答）也会命中这里，
-     * 退回非流式再问一次是合理的兜底（多花一次请求，换"不装作成功"）。 */
-    if (out->reply[0] == '\0') {
+     * 退回非流式再问一次是合理的兜底（多花一次请求，换"不装作成功"）。
+     *
+     * ★★ 2026-12-05：**用户叫停不算"没走通"**（B-23 的连带）。
+     *   漏这个条件的话：按 B 停止且当时一个字都没到 → 这里 return false
+     *   → 界面走"流式失败，退回非流式"→ **又发一次完整请求**。
+     *   他刚说"别继续了"，程序反手又发一个 —— 这是最不该有的那种"贴心"。
+     *   叫停就是叫停：收多少算多少，0 字节也是结果。 */
+    if (out->reply[0] == '\0' && !out->stopped) {
         snprintf(out->error, sizeof out->error,
                  on_delta ? "对方没有返回流式内容（可能是中转不支持 SSE）"
                           : "对方没有返回任何内容");

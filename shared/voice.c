@@ -23,7 +23,10 @@
 #include <3ds.h>
 #include <string.h>
 
-#define VOICE_RING_SIZE  0x30000        /* mic 共享内存，> VOICE_CAP_BYTES */
+/* mic 的共享内存，必须**大于** VOICE_CAP_BYTES（录满 12 秒 = 392640 字节）。
+ * 0x80000 = 524288，留了约 33% 余量：micInit 是按块映射这块内存的，
+ * 给得刚好贴着上限，一次 sampling 溢出就会踩到后面的静态区。 */
+#define VOICE_RING_SIZE  0x80000
 
 /* mic 的共享内存。对齐到 0x1000 是 micInit 的硬要求（它要映射成块） */
 static u8  g_ring[VOICE_RING_SIZE] __attribute__((aligned(0x1000)));
@@ -46,6 +49,13 @@ static int   g_loud_end   = -1;
 static int   g_rms;
 static u64   g_sil_since;               /* 进入静音的时刻（毫秒），VAD 用 */
 static bool  g_full;
+/* "这一次录音里，pump 发现读指针不连续、丢掉跳跃段"的次数与字节数。
+ * 正常的录音这两个数应该恒为 0 —— 一旦非 0，说明写指针在我们背后
+ * 跳过（重启采样、服务复位、别的代码动过共享内存）。
+ * 之所以要暴露出来而不是内部默默处理：这一类不连续如果被当成
+ * "新增采样"搬进来，结果就是上传一段旧录音，而屏上一切正常。 */
+static int   g_resync;
+static int   g_skipped;
 
 void voice_fini(void)
 {
@@ -87,21 +97,32 @@ bool voice_init(void)
 
 bool voice_start(void)
 {
-    bool sampling;
+    bool sampling = false;
 
     if (!g_inited)
         return false;
+
+    /* ① 先停掉上一轮（如果还在采）。
+     *   顺序很要紧：采集中写指针一直在往前跑，此刻记下的任何偏移
+     *   下一秒就过期。而下面要做的恰恰是"从头开始"。
+     *   （上一版是先 micGetLastSampleOffset() 再停 —— 见 ④ 的说明。） */
+    MICU_IsSampling(&sampling);
+    if (sampling) {
+        MICU_StopSampling();
+        /* ★ 停止是异步的：服务可能还在写最后一两个块。
+         *   不停稳就重启，新会话的第一段可能和旧的尾段混在一起。
+         *   2ms 足够（一个采样块约 0.5ms），比"偶尔混进上一句的尾巴"便宜。 */
+        svcSleepThread(2 * 1000 * 1000LL);
+    }
+    g_sampling = false;
 
     g_total      = 0;
     g_rms        = 0;
     g_full       = false;
     g_loud_begin = -1;
     g_loud_end   = -1;
-    g_read       = micGetLastSampleOffset();
-
-    MICU_IsSampling(&sampling);
-    if (sampling)
-        MICU_StopSampling();
+    g_resync     = 0;
+    g_skipped    = 0;
 
     /* loop=true：封顶由我们自己做（见 voice_pump）。
      * 让服务在缓冲满时自己停掉的话，拿不到一个明确的"满了"信号去驱动 UI，
@@ -111,8 +132,31 @@ bool voice_start(void)
                                     0, g_datasize, true)))
         return false;
 
-    g_sampling      = true;
-    g_sil_since     = osGetTime();
+    /* ★★ ④ 读指针必须归零（2026-12-04 真机 bug 的根因）。
+     *
+     *     上面 MICU_StartSampling 的第 5 个参数是 **offset** ——
+     *     "写指针从共享内存的哪儿开始"。这里传的是 0，服务就从环头写。
+     *     而上一版写的是
+     *         g_read = micGetLastSampleOffset();   // 而且还读在停采之前
+     *     于是 g_read 停在**上一轮结束时的位置**，和实际的 0 对不上。
+     *
+     *     voice_pump() 只知道"从 g_read 追到 last"，它看到的是
+     *     "g_read → 环尾 → 0" 这一整段，就把环里**上一轮的旧录音**
+     *     当成新采样搬进 g_out。真机 voice.log 的原话：
+     *         zl down
+     *         begin ok
+     *         stop ok ms=12000 bytes=392640    ← 20 毫秒后，满 12 秒
+     *     20 毫秒不可能录出 392640 字节。这串数字就是旧数据，
+     *     上传给 ASR 之后返回的当然是"上一句" —— 用户报的
+     *     「有时候语音系统还发的是以前的内容」说的就是它。
+     *
+     *     官方 examples/3ds/audio/mic 是 `micbuf_pos = 0;` 再 start 的，
+     *     只是那行太不起眼，抄的时候顺手写成了"接着上次的位置"。
+     */
+    g_read     = 0;
+    g_datasize = micGetSampleDataSize();  /* start 之后再读，取本轮真实环长 */
+    g_sampling = true;
+    g_sil_since = osGetTime();
     return true;
 }
 
@@ -163,15 +207,45 @@ static void measure_rms(const u8 *p, int n)
         g_rms = (int)(acc / (u64)taken);
 }
 
+/* 一帧（甚至一帧掉线之后）最多可能新增多少字节。
+ * 16360Hz × 2 字节 = 32720 字节/秒；1.5 秒 = 49080。
+ * 取 1.5 秒而不是"两三帧"是刻意的：主循环偶尔会被一次 SD 写入、
+ * 一次屏切换卡住几百毫秒，把阈值卡太紧会把**真的录到的声音**丢掉；
+ * 而真正的错误（读指针没归零）动辄是十几万字节，离这条线还很远。 */
+#define VOICE_MAX_STEP_BYTES  (VOICE_RATE * 2 * 3 / 2)
+
 int voice_pump(void)
 {
     int added = 0;
+    u32 gap;
 
     if (!g_sampling || !g_inited)
         return 0;
 
     u32 last = micGetLastSampleOffset();
     u32 from = g_read;
+
+    /* ★★ 不连续守卫（2026-12-04）。
+     *
+     *   正常的"一帧新增"是一个很小的量：16360Hz × 2 字节 ÷ 60fps ≈ 545 字节。
+     *   就算掉一帧、切一次屏，也就几百到一两千字节。
+     *   而"上一轮读指针没归零"那种错误，会让 gap 变成**几十万字节**
+     *   （跨过整个环）。上一版没有这道闸，那段旧数据就被当成新采样
+     *   一路 memcpy 进 g_out，还顺手把 g_total 顶到上限、同一帧就
+     *   voice_full() → 立刻收尾 —— 20 毫秒端出一段 12 秒的旧录音。
+     *
+     *   阈值取 1.5 秒（49080 字节）：比任何合理的掉帧都大得多，
+     *   又远小于"跨环"那种量级，两边都不容易误判。
+     *   超出就当**不连续**处理：只对齐读指针，一个字节都不搬。
+     *   宁可少一点开头，也不能把上一句混进这一句。 */
+    gap = (last >= from) ? (last - from)
+                         : (g_datasize - from) + last;
+    if (gap > (u32)VOICE_MAX_STEP_BYTES) {
+        g_resync++;
+        g_skipped += (int)gap;
+        g_read = last;
+        return 0;
+    }
 
     while (from != last) {
         u32 n     = (last > from) ? (last - from)
@@ -235,6 +309,12 @@ int voice_ms(void)
 int voice_rms(void) { return g_rms; }
 
 bool voice_full(void) { return g_full; }
+
+/* 见 g_resync 的注释：上次 voice_start 之后 pump 丢弃不连续段的次数/字节数。
+ * 界面层每轮录音结束时把它们写进 voice.log —— 这一行有值就说明
+ * "这一次录到的开头不是连续的"，而不是"识别服务听错了"。 */
+int voice_resync_count(void) { return g_resync; }
+int voice_skipped_bytes(void)  { return g_skipped; }
 
 /* VAD：安静够久就认为说完了。
  * 放在这层只给判据，界面决定什么时候用它 —— 要不要"省一次上行"

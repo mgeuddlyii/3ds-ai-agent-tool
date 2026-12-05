@@ -965,6 +965,28 @@ void app_act_event_clear(void)
     g_act_event[0] = '\0';
 }
 
+/* ---- 动作做完之后「自动再跑一轮」的信号（见 app.h 的注释）----
+ *
+ * 只存一个 bool：这里不需要记住"哪个动作"，需要知道的只有
+ * "刚刚有过一次动作，模型还没见过它的结果"。
+ * 结果本身在 g_act_result 里，两份东西各管一件事，不合并 ——
+ * 合并之后"清了结果但忘了清标记"就会白跑一轮空请求。
+ */
+static bool g_auto_cont;
+
+void app_auto_continue_set(bool on)
+{
+    g_auto_cont = on;
+}
+
+bool app_auto_continue_take(void)
+{
+    bool v = g_auto_cont;
+
+    g_auto_cont = false;        /* 取走即清：一轮只续一次 */
+    return v;
+}
+
 
 /* 字号档位 -> 渲染缩放百分比（2026-10-28）。
  * 放在 app 层而不是 config：config.c 里没有"当前配置"这个全局，

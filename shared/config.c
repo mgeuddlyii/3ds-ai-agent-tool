@@ -178,6 +178,20 @@ void config_clamp(AppConfig *cfg)
     if (cfg->security.current_level < 0 || cfg->security.current_level > SEC_LEVEL_MAX)
         cfg->security.current_level = SEC_LEVEL_CHAT;
 
+    /* ★★ 2026-12-05：**persist_level 以前是个死字段**（B-28）——
+     *   写入方有（actapply、设置屏），读取点一个都没有，于是
+     *   "不记住等级"这件事从来没实现过：关掉也会生效。
+     *
+     *   语义就在这里落地：不记住 = 本次启动从 L0 起算。
+     *   放在 clamp 里而不是 config_load 末尾，是因为 clamp 是所有
+     *   "读盘之后归一化"的唯一入口（load 与 app_init 都走它），
+     *   以后再加一条启动路径也不会漏。
+     *
+     *   ⚠️ 只在这里回落，运行期间**不改**：用户在这一次会话里调到 L5，
+     *   就一直有效到关机 —— 他要的是"这次别记住"，不是"立刻降级"。 */
+    if (!cfg->security.persist_level)
+        cfg->security.current_level = SEC_LEVEL_CHAT;
+
     if (cfg->security.granted_count < 0)
         cfg->security.granted_count = 0;
     if (cfg->security.granted_count > CONFIG_MAX_GRANTED)

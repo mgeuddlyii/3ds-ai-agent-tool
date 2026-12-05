@@ -136,10 +136,19 @@ static void pick_handle(u32 down, u32 held)
 
     if (down & KEY_A) {
         if (dockui_pick_apply(g_sel)) {
-            app_status_set(S(S0954));
+            /* ★★ 这里原来有一句 `app_status_set(S(S0954));` —— **必崩**。
+             *
+             *   S0954 的文案是「「%s」→ %s / %s」，三个占位符，而这里
+             *   **一个参数都没给**。app_status_set 是变参函数，vsnprintf 会
+             *   把栈上的垃圾当指针去解引用 —— 真机表现就是"在选模型这一屏
+             *   按 A 直接软件崩溃"，每次必现，而且崩溃点看不出跟状态行有关。
+             *
+             *   而且它本来就是多余的：dockui_pick_apply() 内部已经用
+             *   **三个参数**把同一句文案写好了，这里再写一遍只会盖掉它。
+             *   所以正确的修法是**删掉**，不是补参数。 */
             app_pop();
         } else {
-            app_status_set(S(S0955));
+            app_status_set(S(S0955));   /* 这条没有占位符，用法是对的 */
         }
         return;
     }

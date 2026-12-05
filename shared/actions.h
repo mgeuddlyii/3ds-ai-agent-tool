@@ -205,7 +205,36 @@ bool actions_check_svc(const ActionReq *req, char *msg, size_t msg_cap);
  * 单独列成一个函数而不是在确认屏里 if 某几个 id ——
  * 以后每加一个不可逆动作，都必须在这里显式登记；
  * 漏登记的后果是它只被确认一次，而用户未必看清自己按了什么。 */
-bool actions_needs_double_confirm(ActionId id);;
+bool actions_needs_double_confirm(ActionId id);
+
+/* ---- 安全等级对"能写到哪"的影响（2026-12-04 用户定义）-------------
+ *
+ *   L5 —— **任意读写**：file.* 的 name 可以直接给绝对路径，直接放行；
+ *   L4 —— 默认在沙箱 out/ 里；给了绝对路径也**可以通过**，
+ *         但要多一道"再按一次"的允许（等于"经用户同意才越界"）；
+ *   L0..L3 —— 只在沙箱里，绝对路径一律拒绝。
+ *
+ * 为什么等级由界面层喂进来：`app_cfg()` 在 app 层，shared 不该反过来依赖它
+ * （同 actions_is_setting 那段注释的道理）。所以界面在**解析与执行之前**
+ * 调一次 actions_set_level()，这里只读。
+ *
+ * 两条底线与等级无关，任何 L 都不能越过：
+ *   ① 只认 `sdmc:/` —— nand:/、twln:/ 这些系统分区是"一写就变砖"的地方，
+ *      白名单在编译期定死，不是运行时判断；
+ *   ② 路径里不许出现 `..` 段 —— `sdmc:/a/../../../` 这种拼法能绕过前缀检查，
+ *      而前缀检查正是这里唯一的护栏。 */
+void actions_set_level(int lv);
+int  actions_level(void);
+
+/* name/to 是不是一个绝对路径（`sdmc:/` 开头，不分大小写）。 */
+bool actions_name_is_abs(const char *name);
+
+/* 这条请求是否越出了沙箱（file.* 给了绝对路径）。
+ * 确认屏靠它决定"要不要第二次允许"，以及要不要把**完整路径**摆出来。 */
+bool actions_req_outside(const ActionReq *req);
+
+/* 这条请求要不要"再按一次 A"（越界写 + L4 时成立，见 actions.c）。 */
+bool actions_req_double(const ActionReq *req);
 
 /* 文件与凭据类的参数校验。 */
 bool actions_check_fileop(const ActionReq *req, char *msg, size_t msg_cap);

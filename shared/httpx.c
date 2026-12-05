@@ -222,8 +222,23 @@ static void ck_parse_set_cookie(const char *v)
 typedef struct {
     HxSink fn;
     void  *user;
+    bool (*tick)(void *user);   /* 见 HxReq.on_tick */
     char   location[1024];
 } XferCtx;
+
+/* curl 的 progress 回调：**没有数据时也会被调**，这是整条链上
+ * 唯一能在"等首字节"那几十秒里周期执行的位置（见 HxReq.on_tick）。
+ * 返回非 0 = 中止传输。 */
+static int on_progress(void *u, curl_off_t dt, curl_off_t dn,
+                       curl_off_t ut, curl_off_t un)
+{
+    XferCtx *xc = (XferCtx *)u;
+    (void)dt; (void)dn; (void)ut; (void)un;
+
+    if (!xc || !xc->tick)
+        return 0;
+    return xc->tick(xc->user) ? 0 : 1;
+}
 
 static size_t on_header(char *ptr, size_t sz, size_t nm, void *u)
 {
@@ -478,6 +493,7 @@ long hx_perform(const HxReq *req, HxSink on_body_fn, void *user,
     snprintf(cur, sizeof cur, "%s", req->url);
     xc.fn   = on_body_fn;
     xc.user = user;
+    xc.tick = req->on_tick;
     xc.location[0] = '\0';
 
     max_hops = req->follow ? 6 : 1;
@@ -533,6 +549,13 @@ long hx_perform(const HxReq *req, HxSink on_body_fn, void *user,
         curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, 8L);
         curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_body);
         curl_easy_setopt(e, CURLOPT_WRITEDATA, &xc);
+        /* 心跳：有它才谈得上"请求期间的界面还活着"。
+         * NOPROGRESS 默认是 1（curl 会主动跳过这个回调），必须显式关掉。 */
+        if (xc.tick) {
+            curl_easy_setopt(e, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(e, CURLOPT_XFERINFOFUNCTION, on_progress);
+            curl_easy_setopt(e, CURLOPT_XFERINFODATA, &xc);
+        }
         /* 接收缓冲：只给调用方指定了才设。分寸见 httpx.h 的说明 ——
          * 大缓冲摊薄系统调用（默认 16 KB 意味着每 16 KB 一次 write 系统调用），
          * 小缓冲省内存。所以这个值归调用方按型号定，不在这里写死一个"快"的。 */

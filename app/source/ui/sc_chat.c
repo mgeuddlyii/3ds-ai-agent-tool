@@ -136,11 +136,37 @@ static void text_changed(int i)
     if (i >= 0 && i < CHAT_MAX)
         g_lines[i] = 0;
 }
-static int  g_scroll;
-/* 条内滚动（像素）。g_scroll 是**按条**跳的：当最后一条回复比一屏还高时，
- * 按条跳一点用都没有 —— 它从头开始画、结尾被裁在屏外，而 g_scroll 只能
- * 整条跳过。这里记"在最后一条内部又往上翻了多少"，只在 g_scroll==0 生效。 */
-static float g_intra;
+/* ★ 2026-12-04：滚动改成**像素模型**，替掉原来的 g_scroll（按条跳）+ g_intra
+ *   （只对最后一条生效的条内偏移）。
+ *
+ *   原模型的问题正是用户报的那句"像一页一页翻动"：往上翻一步 = 换一条消息，
+ *   而一条消息就是三五行的整块 —— 屏幕上"唰"地跳一整块过去，读起来像翻页。
+ *   而 g_intra 只对最后一条生效，翻到中间那些消息就完全没有细粒度了。
+ *
+ *   新模型只有一个量：**内容顶端相对阅读区顶端的像素位置**。
+ *     0    = 从最早那条的顶上看（内容比一屏短时自然就是 0）
+ *     负值 = 已经往上推了 -g_top_px 像素（正在看**更晚**的内容）
+ *     下限 = 视口高 - 内容总高（末尾贴住阅读区底部，也就是"最新"）
+ *   ⚠️ 方向别记反：负得越多越接近最新，0 才是最早。
+ *      上一版注释把这一条写反了，而代码是对的 —— 这种注释比没有更坏。
+ *   于是"翻多少"和"翻多少像素"是同一件事，不存在跳整块。
+ *
+ *   ⚠️ 高度必须用 msg_lines()（它按 text_line_h 换成像素）来算，
+ *   不能用"行数"直接比 —— 字号档位会把 text_line_h 改掉。 */
+static float g_top_px;
+
+/* ★ 2026-12-04：要不要**自动跟着最新内容走**。
+ *
+ *   之前只有一个行为：每来一段增量就 reanchor（= 跳回最新）。
+ *   于是流式回复期间用户想往回读一段，推摇杆刚挪开，下一个 token 落地
+ *   就把他拽回底部 —— 手感是"摇杆失灵"。而且请求整个阻塞主循环，
+ *   连按键都读不到，看起来就更像卡死。
+ *
+ *   现在它是用户意图的锁存：
+ *     true  —— 自动跟随（默认；发新消息、滚到最底都会重新置上）
+ *     false —— 用户自己翻到上面去了，**新内容不许再动他的视口**
+ *   滚回最底部（at_newest）时自动恢复 true，不用额外按钮。 */
+static bool g_follow = true;
 
 /* ★ 摇杆滚动（2026-10-23）：连续量 + 余数。
  *
@@ -391,6 +417,16 @@ static int  g_ask_sel;
 static const char *ask_opt(int i);       /* 前向声明（实现在 render_ask 附近） */
 static int         ask_opt_count(void);
 static void        ask_choose(int i);
+static void        ask_to_keyboard(void);
+static Rect        ask_btn_rect(int i);
+
+/* ★ 2026-12-04：连续自动续跑的轮数。
+ * 动作 → 续跑 → 模型又发一个动作 → 再续跑……这条链子理论上能一直转，
+ * 而每一次都还要用户点一次"允许"，所以真跑飞的概率不高；
+ * 但这个计数器是**兜底**的：服务器抽风（比如每轮都回同一个动作）
+ * 时，没有它就是一串无声的请求，用户只看到电量和流量在掉。
+ * 用户自己发一句话就清零（那代表一轮新任务开始）。 */
+static int g_auto_seq;
 
 /* ★ 翻译模式：**不新开屏**，只给对话屏加一个模式位。
  * 翻译要的输入法、语音、多轮、滚动、错误提示对话屏全有，
@@ -481,7 +517,7 @@ static bool g_action_ready;     /* 这条回复里带了动作，画完就去推
 static int g_qp;            /* 下一次 SELECT 填第几条 */
 static int g_qp_last = -1;  /* 上一次真的填了第几条（R 改的就是它） */
 
-static void push_msg(MsgKind kind, const char *text, bool in_ctx);
+static int  push_msg(MsgKind kind, const char *text, bool in_ctx);
 static void edit_phrase(void);
 static void export_history(void);
 static const ProviderDef *chat_provider(void);
@@ -690,34 +726,116 @@ static int msg_lines(int i)
     return n;
 }
 
+/* 阅读区的可视高度（像素，不含顶部标题条与底部状态行）。 */
+static float view_px(void)
+{
+    return (float)(W_TOP_CONTENT_B - text_line_h() - W_TOP_CONTENT_Y);
+}
+
+/* 全部消息排成一列的总高度（像素）。 */
+static float content_px(void)
+{
+    float h = 0.0f;
+
+    for (int i = 0; i < g_count; ++i)
+        h += (float)(msg_lines(i) * text_line_h());
+    return h;
+}
+
+/* 合法区间的下限 = "内容末尾贴住阅读区底部"，也就是最新那一端。
+ * 内容比一屏还短时没有可翻的，下限就是 0（等于上限）。 */
+static float scroll_floor(void)
+{
+    float minp = view_px() - content_px();
+
+    return minp > 0.0f ? 0.0f : minp;
+}
+
+/* 视口是不是停在最新那一端。
+ * 容差 0.5px：g_top_px 是 float 累加出来的，恰好相等不该靠运气。 */
+static bool at_newest(void)
+{
+    return g_top_px <= scroll_floor() + 0.5f;
+}
+
+/* 把 g_top_px 夹回合法区间：上限 0（内容顶端对齐），下限 = 末尾贴底。 */
+static void scroll_clamp(void)
+{
+    float minp = scroll_floor();
+
+    if (g_top_px < minp)
+        g_top_px = minp;
+    if (g_top_px > 0.0f)
+        g_top_px = 0.0f;
+}
+
+/* 滚动只有这一个实现：主循环的摇杆/十字键、请求进行中的心跳都走它。
+ * n > 0 = 往回看更早的（内容下移），n < 0 = 往更新的方向。
+ * 顺手维护 g_follow：滚到最底就是"我要跟着最新"，
+ * 离开最底就是"我在读上面，别动我"。 */
+static void scroll_by_lines(int n)
+{
+    if (n == 0)
+        return;
+    g_top_px += (float)n * (float)text_line_h();
+    scroll_clamp();
+    g_follow = at_newest();
+}
+
+/* 回到"最新"：内容末尾贴着阅读区底部。
+ * 内容比一屏短时自然就是 0；比一屏长时是那个负的下限。 */
+static void scroll_to_newest(void)
+{
+    g_top_px = 0.0f;
+    scroll_clamp();
+}
+
+/* ★ reanchor 现在是「排版一变就回到最新」。
+ *
+ * 原来它按"行预算"挑一个起始下标，再由 render 从那一条开始顶格画 ——
+ * 那套和像素模型不兼容，而且每收到一段增量就要重挑下标，
+ * 长回复时屏幕会一格一格地抖。改成像素模型后，"最新"只有一个落点：
+ * 末尾贴底。要不要停在别处，由用户推摇杆决定。 */
 static void reanchor(void)
 {
-    int used = 0;
-    int start = g_count;
-
-    while (start > 0) {
-        int ln = msg_lines(start - 1);
-        if (used + ln > CHAT_LINES_BUDGET && start < g_count)
-            break;
-        used += ln;
-        --start;
+    if (g_follow) {
+        scroll_to_newest();
+        return;
     }
-    g_scroll = start;
-    /* 回到"最新一组"时条内偏移必须归零，否则新消息到了、屏幕却还停在
-     * 上一条被翻到一半的位置，看起来像"发送没反应"。 */
-    if (start == 0)
-        g_intra = 0.0f;
+    /* 用户正在往上读：内容虽然变长了，但**不许动他的视口**。
+     * 只做一次钳制 —— 否则列表挤掉最旧一条时（CHAT_MAX）偏移会飞出区间。 */
+    scroll_clamp();
 }
 
 /* 时间戳在这一个地方落地：所有"往列表里加一条"的路都经过它，
- * 于是不可能出现"某几类消息忘了带时间"的漏网。 */
-static void push_msg_ts(MsgKind kind, const char *text, bool in_ctx,
-                        unsigned ts)
+ * 于是不可能出现"某几类消息忘了带时间"的漏网。
+ *
+ * ★★ 2026-12-05：**返回写入的下标**（B-20）。
+ *
+ *   原来返回 void，调用方只能自己先 `slot = g_count` 再 push。这在列表
+ *   没满时恰好相等，一旦满了 push 会先左移一格，于是"记下的下标"和
+ *   "真正写进去的下标"差一格 —— 而调用方拿那个下标去判断
+ *   `slot < g_count`，从第 47 条起**永远为假**：回复不落列表、流式增量
+ *   全被丢掉、屏上停在「正在问…」。这种"同一个量算两遍"的写法不该存在，
+ *   谁写进去谁回报，调用方不再需要算术。 */
+static int push_msg_ts(MsgKind kind, const char *text, bool in_ctx,
+                       unsigned ts)
 {
     if (g_count >= CHAT_MAX) {
         /* 满了就挤掉最旧的：屏幕本来就放不下更早的内容 */
         memmove(g_msgs, g_msgs + 1, sizeof(Msg) * (CHAT_MAX - 1));
         g_count = CHAT_MAX - 1;
+
+        /* ★★ 2026-12-05：行数缓存必须**跟着一起左移**（B-21）。
+         *
+         *   原来只搬了 g_msgs。g_lines[i] 记的是"左移前第 i 条"的行数，
+         *   于是从第一条起整体错位一格：content_px() 的总高、scroll_floor()
+         *   的下限、render_top() 的"跳过消息"判断全部跟着错 —— 表现是
+         *   摇杆滚到一半顶住、或整条消息漏画，而且只在列表真满之后出现，
+         *   平时看不出来。
+         *
+         *   最后一格不用清：下面 text_changed(g_count) 会把它置 0 重算。 */
+        memmove(g_lines, g_lines + 1, sizeof(short) * (CHAT_MAX - 1));
 
         /* ★ 挤掉一条之后**所有下标都往左挪了一格**，打开的思考块也要跟着挪，
          * 否则它指向的是下一条 —— 用户点开的是 A 条的思考，屏幕上展开的
@@ -732,16 +850,18 @@ static void push_msg_ts(MsgKind kind, const char *text, bool in_ctx,
     g_msgs[g_count].think[0] = '\0';
     g_msgs[g_count].skip = !in_ctx;
     g_msgs[g_count].ts = ts;
+    text_changed(g_count);
     ++g_count;
-    text_changed(g_count - 1);
 
     /* 跟着滚到底部：新消息出现却要手动往下翻，是最招人烦的 */
     reanchor();
+
+    return g_count - 1;         /* 真正写进去的那一格（见上面的长注释） */
 }
 
-static void push_msg(MsgKind kind, const char *text, bool in_ctx)
+static int push_msg(MsgKind kind, const char *text, bool in_ctx)
 {
-    push_msg_ts(kind, text, in_ctx, (unsigned)time(NULL));
+    return push_msg_ts(kind, text, in_ctx, (unsigned)time(NULL));
 }
 
 /* --------------------------------------------------------------------------
@@ -841,6 +961,16 @@ static void voice_begin(void)
         vlog("begin FAIL unavailable mic_rc=%d", voice_mic_rc());
         return;
     }
+    /* ★ 已经在录就不重开（2026-12-04）。
+     *   两个入口都会调到这里：按住 ZL、点下屏麦克风钮。以前没有这道闸，
+     *   于是"先点了麦克风钮、再顺手按住 ZL"会把已经录了几秒的缓冲
+     *   **清零重来** —— 用户看到的是"说了一半突然没了"，日志里是
+     *   两行 begin ok 中间夹一段没有 stop 的录音。
+     *   不重开不等于不理它：下面按住期间照样 pump，松手照样收尾。 */
+    if (g_rec) {
+        vlog("begin SKIP already recording ms=%d", voice_ms());
+        return;
+    }
     if (!voice_start()) {
         app_status_set(S(S0104));
         app_note("voice: start failed rc=%d", voice_mic_rc());
@@ -886,6 +1016,11 @@ static void voice_finish(void)
     app_note("voice: captured ms=%d bytes=%d rms=%d sent=%d",
              ms, n, rms, (int)sent);
     vlog("stop ok ms=%d bytes=%d rms=%d sent=%d", ms, n, rms, (int)sent);
+    /* 不连续诊断：正常应当没有这一行。有就说明这一次录音的**开头被丢掉过**，
+     * 识别不准的原因在采集侧，跟识别服务无关（见 voice.c 的 g_resync）。 */
+    if (voice_resync_count() > 0)
+        vlog("stop WARN resync=%d skipped=%d", voice_resync_count(),
+             voice_skipped_bytes());
     app_status_set(S(S0107));
     g_asr_armed = true;         /* 下一帧才真的发（见文件头两帧拆法的说明） */
 }
@@ -928,10 +1063,19 @@ static void asr_apply(const AsrResult *src, size_t n)
 
     if (r.ok && r.text[0]) {
         /* **追加**到输入框尾部，而不是覆盖：语音接着键盘打是很自然的需求
-         * （先输了"帮我看"，再接着说"这个文件"）。 */
+         * （先输了"帮我看"，再接着说"这个文件"）。
+         *
+         * ★ 但追加有个必须留痕的分支（2026-12-04）：输入框里如果**本来就
+         *   有字**（上一句识别结果没发出去、或手打的没发），追加出来的
+         *   就是"旧 + 新"混在一行。用户看到"怎么又带上以前的内容了"，
+         *   而这条日志能把两种完全不同的原因分开：
+         *     have=0 → 是识别服务返回了旧内容（采集/上传的问题）
+         *     have>0 → 是输入框里原本就有东西（界面没清干净）
+         */
         size_t have = strlen(g_input);
         size_t add  = strlen(r.text);
 
+        vlog("asr apply append have=%d add=%d", (int)have, (int)add);
         if (have + add + 2 < CHAT_TEXT) {
             snprintf(g_input + have, CHAT_TEXT - have, " %s", r.text);
         } else {
@@ -1027,10 +1171,29 @@ static void asr_apply(const AsrResult *src, size_t n)
  */
 static Thread        g_asr_th;
 static volatile int  g_asr_done;      /* 线程自己置 1，唯一完成判据 */
-static bool          g_asr_busy;
 static const void   *g_asr_pcm;
 static size_t        g_asr_n;
 static AsrResult     g_asr_res;
+/* 60 秒那条"还在等"只报一次，别每帧都刷屏（vlog 是真写 SD 卡）。 */
+static bool          g_asr_warned;
+
+/* ★★ 2026-12-04：删掉了原来的 `g_asr_busy`，改由**线程指针**做唯一判据。
+ *
+ *   原来有两个变量描述同一件事：`g_asr_busy`（界面认为在跑）和
+ *   `g_asr_th`（线程真的活着）。它们会分家，而分家就是本文件里
+ *   最难受的一类 bug：
+ *     · asr_poll 超时那一支把 g_asr_th 置空、却没管还在跑的线程，
+ *       接着 do_asr 又建了第二个线程 —— 两个线程同时用 httpx 的
+ *       连接池（那个池是单线程假设的），回来的结果互相覆盖。
+ *     · chat_leave 里 join 完把 busy 清掉、却没有 asr_apply，
+ *       用户刚说的话就这么静默丢了（真机 voice.log 里表现为
+ *       「asr begin 之后没有 asr done」，而屏上什么都不显示）。
+ *   一个状态一个变量，就不会有"它俩谁说的是真的"这个问题。 */
+static bool asr_pending(void) { return g_asr_th != NULL; }
+
+/* 请求进行中的心跳（定义在 chat_handle 之前，见那里的长注释）。
+ * 在这里只用地址，所以前置声明就够，不必把整段搬到前面。 */
+static bool chat_live_tick(void *user);
 
 static void asr_thread_main(void *arg)
 {
@@ -1043,7 +1206,7 @@ static void do_asr(void)
 {
     const AsrDef *d = asr_current();
 
-    if (g_asr_busy)
+    if (asr_pending())
         return;                       /* 上一轮还没回来，别叠第二条请求 */
 
     g_asr_pcm = voice_pcm(&g_asr_n);
@@ -1067,7 +1230,7 @@ static void do_asr(void)
     memset(&g_asr_res, 0, sizeof g_asr_res);
     g_asr_done = 0;
     g_asr_t0   = osGetTime();
-    g_asr_busy = true;
+    g_asr_warned = false;
 
     /* ★ 2026-12-04：栈从 32KB 加到 96KB。
      *   TLS 握手 + 160KB 上行这段（mbedTLS 的 record 缓冲在栈上）深浅
@@ -1078,7 +1241,6 @@ static void do_asr(void)
                             96 * 1024, 0x30, -2, false);
     if (!g_asr_th) {
         /* 线程建不出来（内存不够）→ 退回同步。宁可卡一次，也别静默不识别。 */
-        g_asr_busy = false;
         app_note("voice: threadCreate failed, sync fallback");
         asr_transcribe(g_asr_pcm, g_asr_n, &g_asr_res);
         asr_apply(&g_asr_res, g_asr_n);
@@ -1089,42 +1251,55 @@ static void do_asr(void)
 }
 
 /* 每帧调一次：完成了就收线程 + 落地结果，没完成就什么都不做
- * （状态行在 do_asr 里已经设成"正在识别…"，一直在那儿就说明在跑）。 */
+ * （状态行在 do_asr 里已经设成"正在识别…"，一直在那儿就说明在跑）。
+ *
+ * ── 超时策略（2026-12-04 重写）────────────────────────────────
+ * 旧版：60 秒没回来就把 g_asr_th 置空、当它不存在。
+ *   两个后果都真的发生过：
+ *     ① 线程并没有死，它还攥着 httpx 的连接池和 g_asr_pcm 指向的录音缓冲；
+ *        下一条请求起来之后，两条线程同时用那个池 —— 结果互相串。
+ *     ② chat_leave 那一支 join 完之后**没有 asr_apply**，
+ *        用户说完的话就这么没了，屏上连"失败"都不显示。
+ * 现在：分两级。
+ *   60 秒 —— 只报警（"还在等"），线程保留。它会回来的，等它。
+ *   180 秒 —— 才真的放弃。这时明确记一笔 "thread leaked"，
+ *             因为那确实漏了一个线程，日志里必须能看见，
+ *             而不是像以前那样装没事。
+ */
 static void asr_poll(void)
 {
-    /* ★ 2026-12-04：**超时兜底**。
-     *
-     *   真机日志里出现过这一幕：第一次识别回了 3311（那时确实完成），
-     *   之后的几次按 ZL **连 `asr begin` 都没有** —— 说明 do_asr 被
-     *   `if (g_asr_busy) return;` 挡住了。也就是说 busy 一直没复位。
-     *
-     *   busy 只有一个地方会复位，就是这个函数；而它要等 g_asr_done。
-     *   done 是工作线程最后一句话 —— 线程要是没走到那儿（栈溢出、curl
-     *   里挂死），done 永远为 0，主线程就会在下面那个 threadJoin 上
-     *   **无限期等下去**，表现就是整屏冻住。
-     *
-     *   30 秒是所有路径里最长的两倍（换 token 12s + 上传 15s + 余量）。
-     *   超过就放弃这一轮：泄漏一个线程远好过整台机器卡死。 */
-    if (g_asr_busy && !g_asr_done &&
-        (unsigned)(osGetTime() - g_asr_t0) > 30000u) {
-        g_asr_busy = false;
-        g_asr_th   = NULL;          /* 不 join：它可能正卡在里面 */
-        app_status_set("识别超时（30 秒）· 请重试");
-        app_note("voice: asr TIMEOUT, worker abandoned");
-        vlog("asr TIMEOUT abandoned");
+    unsigned el;
+
+    if (!g_asr_th)
+        return;
+
+    if (g_asr_done) {
+        /* 走到这里 done 已经是 1，join 立刻返回；
+         * 用 U64_MAX 只是因为 libctru 没有"只探一下"的接口。 */
+        threadJoin(g_asr_th, U64_MAX);
+        threadFree(g_asr_th);
+        g_asr_th   = NULL;
+        asr_apply(&g_asr_res, g_asr_n);
         return;
     }
 
-    if (!g_asr_busy || !g_asr_done)
-        return;
+    el = (unsigned)(osGetTime() - g_asr_t0);
 
-    /* 走到这里 g_asr_done 已经是 1，join 立刻返回；
-     * 用 U64_MAX 只是因为 libctru 没有"只探一下"的接口。 */
-    threadJoin(g_asr_th, U64_MAX);
-    threadFree(g_asr_th);
-    g_asr_th   = NULL;
-    g_asr_busy = false;
-    asr_apply(&g_asr_res, g_asr_n);
+    if (!g_asr_warned && el > 60000u) {
+        g_asr_warned = true;
+        /* 屏上要能区分"还在上传"和"已经死了" —— 这两个在旧版里
+         * 全是同一句"正在识别…"，用户只能干等。 */
+        app_status_set(S(S0107));
+        app_note("voice: asr slow %u ms, still waiting", el);
+        vlog("asr SLOW %u ms (kept)", el);
+    }
+
+    if (el > 180000u) {
+        g_asr_th = NULL;              /* 无超时 join 接口，只能放弃 */
+        app_status_set(S(S1012));
+        app_note("voice: asr ABANDONED %u ms (thread leaked)", el);
+        vlog("asr ABANDONED %u ms thread leaked", el);
+    }
 }
 
 /* ---- 「复制代码」：3DS 没有系统剪贴板，落点只能是输入框 ----------------
@@ -1183,7 +1358,7 @@ static void do_send(void)
     }
     /* 识别中：明确说"在识别"，不要落到下面那句"没配 Key"上 ——
      * 用户刚说完话就按发送是最自然的动作，给错提示会被当成"语音功能坏了"。 */
-    if (g_asr_busy) {
+    if (asr_pending()) {
         app_status_set(S(S0107));
         return;
     }
@@ -1191,6 +1366,12 @@ static void do_send(void)
         app_status_set(S(S0119));
         return;
     }
+
+    /* 用户自己开口 = 一轮新任务，自动续跑的预算从这里重新算。 */
+    g_auto_seq = 0;
+    /* 同理，发送 = 我要看最新。用户可能刚才翻在上面读旧内容，
+     * 这时候新消息落到屏幕外、他以为没发出去。 */
+    g_follow = true;
 
     if (g_translate) {
         const char *pfx = uistr_lang() ? S(S0895) : S(S0894);
@@ -1218,9 +1399,11 @@ static void do_send(void)
 
     /* 占位消息：先占个位，请求回来后原地替换成真内容。
      * 它**不进上下文**（in_ctx=false）—— 万一请求失败、这条留在了
-     * 列表里，下一轮把它当"AI 说过的话"发出去就荒谬了。 */
-    g_pending_slot = g_count;
-    push_msg(MSG_AI, S(S0120), false);
+     * 列表里，下一轮把它当"AI 说过的话"发出去就荒谬了。
+     *
+     * ★ 下标由 push 回报（B-20）：以前是 `slot = g_count` 再 push，
+     *   列表满时差一格 → 从第 47 条起回复全部丢失。 */
+    g_pending_slot = push_msg(MSG_AI, S(S0120), false);
 
     g_input[0] = '\0';
     g_pending = true;
@@ -1269,7 +1452,7 @@ static bool chat_ready(void)
 {
     /* 识别还没回来时不许发对话：同一时刻只允许一条网络请求走 httpx，
      * 见 asr_poll 上方那段"并发边界"。 */
-    if (g_asr_busy)
+    if (asr_pending())
         return false;
     /* ⚠️ 豆包**必须先判**：它走登录态、不走 API Key，
      * 所以"有没有 Key"这个判据对它恒为假。不单独分这一支的后果是
@@ -1374,8 +1557,9 @@ static void pump_autorun(void)
 
     /* keys 丢掉：流式期间不响应按键（"取消"是 M7 的事）。
      * quit 也丢掉：脚本喊退出也不能在这儿退，会把连接留在半路。
-     * stick_y 同样丢掉：流式期间上屏在自动跟随最新内容（reanchor），
-     * 这时让摇杆插一脚只会和"边收边滚"打架。两者都只能等回到主循环再处理。 */
+     * stick_y 同样丢掉：脚本的摇杆是合成量，不经过 hid，没法表达"推到多深"；
+     * 真机上的摇杆**已经能用了** —— 走的是 chat_live_tick（请求心跳里读键），
+     * 那条路和这里是分开的两条，互不干扰。 */
 
     if (shot) {
         char name[48];
@@ -1573,11 +1757,31 @@ static bool on_delta(const char *delta, bool reasoning, void *user)
  * 屏就那么大，再长也只是滚屏成本，没有信息增量。 */
 static int reply_max_tokens(void)
 {
+    int base;
+
     switch (app_cfg()->ai.reply_len) {
-    case CONFIG_REPLY_SHORT: return 300;
-    case CONFIG_REPLY_LONG:  return 1200;
-    default:                 return 600;
+    case CONFIG_REPLY_SHORT: base = 300;  break;
+    case CONFIG_REPLY_LONG:  base = 1200; break;
+    default:                 base = 600;  break;
     }
+
+    /* ★★ 2026-12-04：开了思考就必须**另外**给推理留预算。
+     *
+     *   实测（deepseek-chat，thinking.enabled + reasoning_effort=high）：
+     *   `max_tokens=64` 时 finish_reason=length、reasoning_content 161 字符、
+     *   **content 一个字都没有** —— 推理 token 是从同一个 max_tokens 里扣的。
+     *   也就是说"开了思考反而没答案"，而界面上只会显示一条空的回复，
+     *   用户完全看不出是自己打开的那个旋钮造成的。
+     *
+     *   加的量按档位递增：推理长度本来就随档位涨（low 常见 200~400 token，
+     *   high 能到 1000+）。多出来的这部分不占请求体（max_tokens 就是个整数），
+     *   只是允许模型想得更久。 */
+    if (app_cfg()->ai.thinking > 0) {
+        int lvl = app_cfg()->ai.thinking;
+
+        base += 700 + (lvl > 3 ? 3 : lvl - 1) * 300;
+    }
+    return base;
 }
 
 /* 从下标 end（**不含**）往前数 CHAT_CTX_TURNS 条有效对话，填进 turns，
@@ -1805,13 +2009,13 @@ static void do_real_send(void)
         g_live_slot = -1;
         stream_ok = ok;
 
-        /* 叫停过的这一轮：ok 仍是 true（收多少算多少，见 chatapi.c），
-         * 但界面上得说清"这不是完整回复"，否则用户会以为自己看到的
-         * 就是全部答案。文案复用已有的「取消」，不新增编号。 */
+        /* 叫停过的这一轮：ok 仍是 true（收多少算多少），但界面上得说清
+         * "这不是完整回复"。★ 2026-12-05：这里**不再写状态行**（B-23）——
+         * 原来写了「取消」，可两屏之后就被成功文案覆盖，用户一帧都看不见。
+         * 状态行的权威落点是本函数末尾（`res.stopped` 分支），那里写着
+         * 人话和保留的字数。这里只留一条日志。 */
         if (g_live_cancel) {
             app_note("live: stopped by user, kept=%d bytes", (int)g_live_len);
-            app_status_set(S(S0288));
-            g_live_cancel = false;
         }
 
         if (!ok) {
@@ -1856,7 +2060,13 @@ static void do_real_send(void)
              * 栈上不合适（这条路径的栈深已经很有名了）。 */
             static char clean[CHAT_REPLY_MAX];
             ActionReq   req;
-            ActionId    act = actions_parse(res.reply, clean, sizeof clean, &req);
+            ActionId    act;
+
+            /* ★ 解析之前先把**当前**等级喂进去（2026-12-04）。
+             *   动作里的绝对路径是"能不能通过"的判据，而这个判据属于等级 ——
+             *   等级在设置屏随时可改，所以每次解析前刷新，而不是开机时算一次。 */
+            actions_set_level(app_cfg()->security.current_level);
+            act = actions_parse(res.reply, clean, sizeof clean, &req);
 
             /* ★ 非流式那条路没有回调可分股，思考内容得在这里补进槽位。
              * 流式那半边由 on_delta 直接写进同一个字段。
@@ -1881,8 +2091,18 @@ static void do_real_send(void)
              *   也不要一个偶发失效的复制按钮。 */
             push_reply_chunks(clean, g_pending_slot);
 
-            if (act == ACT_ASK) {
-                /* 提问不是"要动系统"，不该走确认屏（那屏是给不可逆操作用的）。
+            if (res.stopped) {
+                /* ★★ 2026-12-05：**被叫停的这一轮不执行动作**（B-23）。
+                 *
+                 *   动作仍然"解析"（上面那句 actions_parse），因为要把
+                 *   [[ACT:...]] 从正文里剥掉 —— 那是给机器看的标记，
+                 *   不该显示在屏幕上。但**绝不执行**：
+                 *   用户按 B 的意思是"别继续了"，这时候弹一张确认屏，
+                 *   等于让他刚拒绝的东西又回来问一遍。
+                 *   半截回复里出现的动作也未必是模型最终想做的。 */
+                app_note("chat: stopped by user, action ignored (act=%d)", (int)act);
+            } else if (act == ACT_ASK) {
+                /* 提问不是"要动系统"，不该走确认屏（那屏是给不可逆动作用的）。
                  * 直接切下屏选项页。 */
                 snprintf(g_ask_q, sizeof g_ask_q, "%s", req.question);
                 snprintf(g_ask_opts, sizeof g_ask_opts, "%s", req.options);
@@ -1920,8 +2140,14 @@ static void do_real_send(void)
         }
 
         /* 状态行报的是**实际走的路**，不是配置里想要的 ——
-         * 显示"流式"却其实退回非流式，就是 M6 之前那个撒谎的翻版。 */
-        if (chat_offline())
+         * 显示"流式"却其实退回非流式，就是 M6 之前那个撒谎的翻版。
+         *
+         * ★ 2026-12-05：被叫停时**这句话必须是最后一句**（B-23）。
+         *   否则它会像以前那样被"HTTP 200 + N 字节"覆盖掉，
+         *   用户永远看不到"是你自己按停的"。 */
+        if (res.stopped)
+            app_status_set(S(S1014), (int)strlen(res.reply));
+        else if (chat_offline())
             app_status_set(S(S0125), (int)strlen(res.reply),
                            stream_ok ? S(S0126) : "");
         else
@@ -2207,8 +2433,7 @@ void chat_reload_project(void)
     /* 消息表清空重建。不清的话新任务的历史会**接**在旧任务的后面，
      * 而那正是用户抱怨的现象（"换项目了但上屏没变"）。 */
     g_count       = 0;
-    g_scroll      = 0;
-    g_intra  = 0;
+    g_top_px      = 0.0f;
     g_think_open  = -1;
     g_pending     = false;
     g_pending_slot = -1;
@@ -2256,9 +2481,80 @@ void chat_drop_project(int idx, int total)
     chat_reload_project();
 }
 
+/* --------------------------------------------------------------------------
+ * 动作做完之后，自动再跑一轮（2026-12-04）
+ *
+ * ★ 缺它的时候是什么样（用户原话："它问完问题后就不继续工作了"）：
+ *   模型回一句"先去列一下 pkgs/ 里有什么"，带上 [[ACT:file.list]]，
+ *   用户点允许 → 结果进了回灌缓冲 → **然后就没有然后了**。
+ *   因为那份结果要被"下一轮请求"拼进 system 消息才到得了模型手里，
+ *   而下一轮请求原来只有用户开口才会发生。模型那边看来：它说了话、
+ *   什么都没等到，于是任务停在半路。
+ *
+ * ★ 这一轮不产生用户气泡、不写聊天记录：
+ *   屏幕上该出现的证据已经有了（MSG_ACTION 那条"已执行…"），
+ *   再补一条假装的用户发言，用户会以为自己在跟程序对话。
+ * ----------------------------------------------------------------------- */
+#define AUTO_CONT_MAX 8
+
+static const char *auto_cue(void)
+{
+    /* 这句是**发给模型的指令**，不是界面文案，所以不走 i18n 表，
+     * 跟界面语言走就行（和人设里那句 "Reply in English." 同一个道理）。 */
+    return uistr_lang()
+           ? "(auto) The previous action has finished; its result is in the "
+             "system note above. Continue the task from there. Do not repeat "
+             "the same action."
+           : "（自动继续）上一步动作已完成，结果在上面的系统说明里。"
+             "请接着完成任务，不要重复同一个动作。";
+}
+
+static void auto_continue(void)
+{
+    if (!app_auto_continue_take())
+        return;
+
+    /* 上一轮还在飞 / 正在识别：这一轮先不发。
+     * 标记已经取走了，但结果**还在缓冲里**（只有真发出去才会被消费），
+     * 所以用户下一次手动发消息时会一起带上 —— 不算丢。 */
+    if (g_pending || asr_pending()) {
+        app_note("auto: skip (busy pending=%d asr=%d)",
+                 (int)g_pending, (int)asr_pending());
+        return;
+    }
+    if (!chat_ready()) {
+        app_note("auto: skip (not ready)");
+        app_status_set(S(S0119));
+        return;
+    }
+    if (g_auto_seq >= AUTO_CONT_MAX) {
+        app_note("auto: stop at %d rounds", g_auto_seq);
+        return;
+    }
+    ++g_auto_seq;
+
+    snprintf(g_pending_text, CHAT_TEXT, "%s", auto_cue());
+
+    /* 占位气泡照旧走 MSG_AI + in_ctx=false：请求回来时原地换成真内容。
+     * 下标由 push 回报（B-20，同 do_send 那处）。 */
+    g_pending_slot = push_msg(MSG_AI, S(S0120), false);
+    g_pending = true;
+
+    /* 状态行与手动发送说同一句话 —— 这一轮对用户来说就是"又在问了"。 */
+    if (chat_offline())
+        app_status_set(S(S0121));
+    else
+        app_status_set(app_cfg()->ai.stream ? S(S0122) : S(S0123));
+
+    app_note("auto: continue #%d", g_auto_seq);
+}
+
 static void chat_enter(void)
 {
     boot_mark("chat_enter", "begin");
+    /* 请求进行中的心跳交给这一屏：这是"发出去之后还能翻看上文"的唯一入口
+     * （见 chat_live_tick）。离屏时撤销，别的屏不该继承这个钩子。 */
+    chat_set_tick(chat_live_tick, NULL);
     /* 滑轨回到"聊天"格，并把项目表/沙箱文件读一遍 ——
      * 用户可能刚在电脑上往 out/ 里放了东西。 */
     g_tab = 0;
@@ -2284,8 +2580,7 @@ static void chat_enter(void)
         proj_slot(slot, sizeof slot);
         chatlog_set_slot(slot);
     }
-    g_scroll = 0;
-    g_intra  = 0;
+    g_top_px  = 0.0f;
     g_pending = false;
     g_pending_slot = -1;
     g_live_slot = -1;
@@ -2404,6 +2699,23 @@ static void chat_enter(void)
 
         if (ev) {
             push_msg(MSG_ACTION, ev, false);
+
+            /* ★★ 同时**落盘**（2026-12-04）。
+             *
+             *   这一条原来只在内存里：关机/重启之后它消失，而聊天记录里
+             *   还留着模型那句"请你在屏幕下方选择允许"。于是模型重开一看，
+             *   上下文里只有"我让它去执行"、没有任何结果，只能接着说
+             *   "确认屏还在等你按" —— 而那个屏早就不存在了，用户对着
+             *   一片正常的界面被要求按 A/B，这就是他报的那个现象。
+             *
+             *   前缀用中性的 `[act]`：它是**给模型看的机器记录**，
+             *   不占 i18n 表，两种界面语言下都读得懂。 */
+            {
+                char line[ACT_RESULT_MAX + 32];
+
+                snprintf(line, sizeof line, "[act] %s", ev);
+                chatlog_append(false, line, g_msgs[g_count - 1].ts);
+            }
             app_act_event_clear();
         }
     }
@@ -2421,6 +2733,11 @@ static void chat_enter(void)
                        g_have_key ? S(S0153) : S(S0154));
     boot_mark("chat_enter", "done provider=%s key=%d",
               chat_provider()->name, (int)g_have_key);
+
+    /* ★ 从确认屏回来 = 刚刚执行过一个动作，结果在回灌缓冲里等着。
+     *   放在 chat_enter 的**最后**：前面那些复位（g_pending/g_pending_slot）
+     *   都不能把这一轮的占位冲掉，顺序反过来就是一发出去就被清空。 */
+    auto_continue();
 
     /* 弹窗不留到下一次进来：上个会话开着环的弹窗就退出，
      * 再进来时屏幕会被一个不属于当前状态的弹窗盖住。 */
@@ -2675,35 +2992,32 @@ static void render_top(void)
 
     float bottom = (float)W_TOP_CONTENT_B - (float)text_line_h();
 
-    /* ★ 拼前缀用的缓冲必须跟 AI 槽位一样大 —— 曾经留成旧的 150 字节，
-     * 长回复在这被截断、还腰斩 UTF-8 字符，屏上就是个断尾巴的半字。
-     * 现在拼串的事整体挪进了 msg_layout()，那份缓冲也就跟着搬过去了。 */
-    /* ★ 最后一条比可视区还高：把它**底部对齐**。先让人看到刚吐出来的结尾，
-     *   再靠 g_intra 往上翻开头。不这么做的话长回复从头画、结尾裁在屏外，
-     *   而滚动又是按条跳的 —— 中间那几十行永远读不到（2026-12-04 修）。 */
-    if (g_scroll == 0 && g_count > 0) {
-        int   li  = g_count - 1;
-        float h   = (float)(msg_lines(li) * text_line_h());
-        float cap = h - (bottom - (float)W_TOP_CONTENT_Y);
+    /* ★ 2026-12-04：像素滚动（见 g_top_px 的注释）。
+     *
+     *   内容整列从 W_TOP_CONTENT_Y + g_top_px 开始往下排，g_top_px 为负
+     *   就是"已经往上翻了多少"。翻多少像素由摇杆/十字键直接决定，
+     *   不再有"换一条消息"这种整块跳跃。
+     *
+     *   超出阅读区的上下两端交给裁剪框（下面 r_clip_push）——
+     *   上的部分原来会画进标题条（真机上字压住 "AI Agent" 那一行）。 */
+    y = (float)W_TOP_CONTENT_Y + g_top_px;
 
-        if (cap > 0.0f) {
-            if (g_intra > cap)
-                g_intra = cap;
-            y -= cap - g_intra;      /* g_intra 越大，越往回翻（看开头） */
-        } else {
-            g_intra = 0.0f;
-        }
-    }
-
-    /* ★ 2026-12-04：给消息区加一层裁剪框。
-     *   最后一条超高、走"底部对齐"分支时，y 会被算到内容区上方（可能是负值），
-     *   于是开头那几行直接画进标题条 —— 真机表现是"字跑到最上面、压住 AI Agent
-     *   那一行"。行级跳过解决不了（text_draw 一次画完多行，拿不到单行机会），
-     *   裁剪框才是对的做法：内容照常往上走，只是越界的部分不落屏。 */
     r_clip_push(&(Rect){ 0.0f, (float)W_TOP_CONTENT_Y, (float)R_TOP_W,
                          (float)(W_TOP_CONTENT_B - W_TOP_CONTENT_Y), 0 });
-    for (int i = g_scroll; i < g_count && y <= bottom; ++i)
+    for (int i = 0; i < g_count; ++i) {
+        float h = (float)(msg_lines(i) * text_line_h());
+
+        /* 整条都在阅读区上方：跳过不画（也就不必逐行裁）。
+         * 这一支必须用"底边是否已经越过顶线"判，不能用 y < 顶线 ——
+         * 一条长消息的头在屏幕上、身子在屏幕上方时，y 本来就是负的。 */
+        if (y + h <= (float)W_TOP_CONTENT_Y) {
+            y += h;
+            continue;
+        }
+        if (y > bottom)
+            break;
         msg_layout(i, x, y, w, true, &y);
+    }
     r_clip_pop();
 
     /* ★ 2026-12-04：删掉「…（上翻看更早）」这条浮层提示。
@@ -2968,12 +3282,28 @@ static const char *ask_opt(int i)
         size_t      n   = bar ? (size_t)(bar - p) : strlen(p);
 
         if (k == i) {
-            static char out[64];
-            size_t      m = n < sizeof out - 1 ? n : sizeof out - 1;
+            /* ★★ 2026-12-05：缓冲从"一个 64 字节"改成**8 槽轮转**（B-33）。
+             *
+             *   原来只有一个 static out[64]：① 单个选项超过 63 字节就被
+             *   静默截断 —— 而模型给的选项常常是一整句中文（UTF-8 一个字
+             *   3 字节，20 字就 60 字节），截断后还可能劈开一个多字节字符，
+             *   屏上是半截话 + 乱码；② 如果调用方同时持有两个指针
+             *   （渲染 + 命中测试），后一次调用会把前一次的字符串改掉。
+             *
+             *   8 槽轮转同时解决两件事：容量放到 160（比 g_ask_opts 整串
+             *   128 还大，单个选项不可能再被截），且界面同时持有 4 个指针
+             *   （选项上限就是 4）不会被覆盖。
+             *
+             *   ⚠️ 返回值仍然是**静态区**：调用方只在当帧使用，不要存起来
+             *   跨帧比较 —— 那是这个接口的约定，不是这次的改动引入的。 */
+            static char out[8][160];
+            static int  turn;
+            char       *o = out[turn++ & 7];
+            size_t      m = n < sizeof out[0] - 1 ? n : sizeof out[0] - 1;
 
-            memcpy(out, p, m);
-            out[m] = '\0';
-            return out;
+            memcpy(o, p, m);
+            o[m] = '\0';
+            return o;
         }
         if (!bar)
             break;
@@ -2995,8 +3325,15 @@ static int ask_opt_count(void)
     return n > 4 ? 4 : n;
 }
 
-/* 把第 i 项填进输入框，然后关掉选项页。
- * **不自动发送**：用户还有机会改字，也能看清自己回了什么。 */
+/* 把第 i 项填进输入框，并**直接发出去**（2026-12-04 改）。
+ *
+ * 原来只填不发，让人再按一次 Y 才算回答。真机上这一段是这样过的：
+ * 模型问一句 → 下屏弹出选项 → 用户点一项 → 输入框里出现那几个字 →
+ * 还得再找"发送"键。一次提问要两次操作，中间还很容易以为已经发出去了
+ * （屏上确实出现了自己"说过"的字）。
+ *
+ * 模型给的选项本来就是一句完整的回答，不需要再编辑；要改的话，
+ * 选完之后它会作为一条普通用户消息留在对话里，跟手动发的一模一样。 */
 static void ask_choose(int i)
 {
     const char *o = ask_opt(i);
@@ -3011,7 +3348,32 @@ static void ask_choose(int i)
     g_input[n] = '\0';
     g_ask_opts[0] = '\0';
     g_ask_q[0]    = '\0';
-    app_status_set("已填进输入框：按 Y 发送");
+
+    do_send();          /* 内部会校验"空/没配 Key/识别中"，失败就只给状态提示 */
+}
+
+/* 没有选项时"用键盘回答"：关掉选项页、直接切到键盘格。
+ *
+ * 必须清掉 g_ask_*：render_bottom 里选项页排在面板格**之前**，
+ * 留着它下屏就永远被那一页盖着，人看不到键盘 ——
+ * 表现出来就是"按了 A 没反应"，而其实格已经切过去了。 */
+static void ask_to_keyboard(void)
+{
+    g_ask_opts[0] = '\0';
+    g_ask_q[0]    = '\0';
+    g_tab         = 1;              /* 面板 0 = 键盘 */
+    app_status_set(S(S0161));
+}
+
+/* 选项按钮的矩形。**渲染与触摸命中共用这一张表。**
+ * 早先两处各算一遍（56 + i*38），改任何一个数都会错位半格，
+ * 而错位的表现是"点了没反应"——查起来极费劲。 */
+static Rect ask_btn_rect(int i)
+{
+    Rect r = { (float)W_BOT_MARGIN, 90.0f + (float)i * 31.0f,
+               (float)W_BOT_USABLE, 28.0f, 0 };
+
+    return r;
 }
 
 static void render_ask(void)
@@ -3019,21 +3381,46 @@ static void render_ask(void)
     const int n = ask_opt_count();
 
     w_bot_header(S(S0984));                       /* 「提问」 */
-    w_wrap((float)W_BOT_MARGIN, 30.0f, (float)W_BOT_USABLE,
-           S(S0985), w_c(C_SLOT_MUTED), TEXT_LINE_H);   /* 它想确认一件事，请选一项 */
 
-    for (int i = 0; i < n; ++i) {
-        Rect        r = { (float)W_BOT_MARGIN, 56.0f + (float)i * 38.0f,
-                          (float)W_BOT_USABLE, 34.0f, 0 };
-        const char *o = ask_opt(i);
-
-        if (!o)
-            break;
-        w_button(&r, o, (i == g_ask_sel ? W_BTN_SELECTED : W_BTN_NORMAL)
-                        | (app_touch_on(&r) ? W_BTN_PRESSED : 0));
+    /* ★ 提问内容本体必须画出来（2026-12-04 用户要求：
+     *   "他问我的时候，我希望能自动弹出来他提问我内容"）。
+     *
+     *   原来这里只有一句固定的「它想确认一件事，请选一项」，g_ask_q 只在
+     *   日志里出现过 —— 用户看到一个选项页，却不知道它在问什么，
+     *   只能回头猜上屏那段回复，而回复往往已经滚出屏幕了。
+     *
+     *   占**固定 3 行**、多的裁掉（r_clip）：选项按钮的位置必须是个常数。
+     *   按实际高度排的话，渲染和触摸命中会各算一次、算出两个不同的 y，
+     *   表现出来就是"点按钮点了没反应"——最难查的那一类错位。 */
+    if (g_ask_q[0]) {
+        r_clip_push(&(Rect){ 0.0f, (float)W_BOT_CONTENT_Y, (float)R_BOT_W,
+                             (float)(TEXT_LINE_H * 3), 0 });
+        w_wrap((float)W_BOT_MARGIN, (float)W_BOT_CONTENT_Y,
+               (float)W_BOT_USABLE, g_ask_q, w_c(C_SLOT_FG), TEXT_LINE_H);
+        r_clip_pop();
     }
 
-    w_bot_footer(S(S1010));
+    if (n > 0) {
+        for (int i = 0; i < n; ++i) {
+            Rect        r = ask_btn_rect(i);
+            const char *o = ask_opt(i);
+
+            if (!o)
+                break;
+            w_button(&r, o, (i == g_ask_sel ? W_BTN_SELECTED : W_BTN_NORMAL)
+                            | (app_touch_on(&r) ? W_BTN_PRESSED : 0));
+        }
+        w_bot_footer(S(S1010));
+    } else {
+        /* 没有选项 = 它想要一句自由回答。
+         * 这**不是**错误用法（`ask question=...` 单写完全合法），
+         * 所以给一个"去键盘回答"的按钮，而不是干瞪着一片空白。 */
+        Rect r = ask_btn_rect(0);
+
+        w_button(&r, S(S0161),
+                 W_BTN_NORMAL | (app_touch_on(&r) ? W_BTN_PRESSED : 0));
+        w_bot_footer(S(S0172));
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -3138,8 +3525,7 @@ static void clear_session(void)
     for (int i = 0; i < g_count; ++i)
         text_changed(i);
     g_count        = 0;
-    g_scroll       = 0;
-    g_intra  = 0;
+    g_top_px       = 0.0f;
     g_think_open   = -1;
     g_pending      = false;
     g_pending_slot = -1;
@@ -3212,8 +3598,12 @@ static void render_bottom(void)
         return;
     }
 
-    /* AI 在等回答：整屏给选项页（用户要求"下屏自动切到它给的选项页"） */
-    if (g_ask_opts[0]) {
+    /* AI 在等回答：整屏给提问页（用户要求"下屏自动切到它给的选项页"）。
+     *
+     * ★ 判据是 `q || opts`，不是只看 opts（2026-12-04 修）：
+     *   只判 opts 时，模型写一句 `ask question=...`（不带选项）就**什么都不会弹**
+     *   —— 它在等回答、屏幕却还是原来那格，用户根本不知道有事要回。 */
+    if (g_ask_q[0] || g_ask_opts[0]) {
         render_ask();
         return;
     }
@@ -3411,31 +3801,83 @@ static void chat_stick_scroll(void)
         return;
     g_stick_acc = 0;
 
-    if (dy < 0) {                        /* 上推 = 往回看更早的 */
-        if (g_scroll > 0) {
-            --g_scroll;
-        } else if (g_count > 0) {
-            /* 已经在最新一组：改成在最后一条**内部**翻，否则长回复的开头
-             * 与中间段永远看不到（按条跳只能整条跳过它）。 */
-            float h   = (float)(msg_lines(g_count - 1) * text_line_h());
-            float cap = h - ((float)W_TOP_CONTENT_B - (float)text_line_h()
-                             - (float)W_TOP_CONTENT_Y);
+    /* ★ 2026-12-04：一格 = **一行**（像素级），不再"换一条消息"。
+     *   原来这里是 --g_scroll / ++g_scroll，一步跳过一整条消息
+     *   （三五行的整块），读起来就像翻页 —— 用户的原话。
+     *   现在只动 g_top_px：上推看更早（内容整体下移），下推看更新。
+     *   边界交给 scroll_clamp（顶端 0、末尾贴底）。 */
+    /* dy < 0（上推）= 往回看更早的 → 内容下移 = g_top_px 变大 */
+    scroll_by_lines(dy < 0 ? +1 : -1);
+}
 
-            if (cap > 0.0f) {
-                g_intra += (float)text_line_h();
-                if (g_intra > cap)
-                    g_intra = cap;
-            }
-        }
-    } else {                             /* 下推 = 往新的方向 */
-        if (g_intra > 0.0f) {
-            g_intra -= (float)text_line_h();
-            if (g_intra < 0.0f)
-                g_intra = 0.0f;
-        } else if (g_scroll + 1 < g_count) {
-            ++g_scroll;
-        }
+/* ★★ 请求进行中的心跳（2026-12-04）。
+ *
+ *   用户的原话：「当我发送内容之后，通过摇杆就无法控制上文上下滑了，
+ *   上面就卡住了，但是依然在处理任务。」
+ *
+ *   原因不是滚动坏了，是**根本没有代码在读摇杆**：一次聊天请求把主循环
+ *   阻塞几十秒，hidKeysDown/hidKeysUp 一次都不跑。等首字节那几十秒里
+ *   连 live_flush 都不会被调（它只在收到增量时跑），屏幕完全是死的。
+ *
+ *   传输层的心跳（HxReq.on_tick → curl progress）是这条链上唯一
+ *   "没数据也周期执行"的位置，所以读键 + 重画都放这儿。
+ *
+ *   三条约束，都是踩过坑才写下来的：
+ *     ① 只做轻活：它跑在 curl 的读取循环里，做重活直接拖慢传输；
+ *     ② 节奏不稳定（每秒几次，取决于网络），所以滚动量按**时间**折算，
+ *        不能像主循环那样"一帧一行"，否则网速一变手感差好几倍；
+ *     ③ 返回 false 才是叫停（curl 会中止），true 表示继续收。
+ */
+static bool chat_live_tick(void *user)
+{
+    static u64 last_ms;
+    u64 now;
+    int dy, lines;
+
+    (void)user;
+
+    if (g_live_cancel)
+        return false;
+
+    hidScanInput();
+
+    /* ⚠️ 摇杆必须**在这里自己采一次**。
+     *   app_circle_y() 只是 main.c 帧循环里 app_circle_frame() 留下的缓存，
+     *   而那个循环此刻正被这次请求挡在门外面 —— 直接读它拿到的是
+     *   "发出去那一刻"的旧值（基本是 0），摇杆永远动不了。
+     *   这和 main.c 里那两行是同一套顺序，不是重复代码：
+     *   一条在帧循环里跑，一条在请求中间跑，不会同时发生。 */
+    {
+        circlePosition cpos;
+        hidCircleRead(&cpos);
+        app_circle_frame((int)cpos.dx, (int)cpos.dy);
     }
+
+    /* 等首字节那几十秒里没有增量，live_flush 不会被调 ——
+     * 想中途放弃（B）就只能在这儿认。 */
+    if (hidKeysDown() & KEY_B) {
+        g_live_cancel = true;
+        app_note("live: cancel requested by tick");
+        return false;
+    }
+
+    dy = -app_circle_y();
+    if (dy <= STICK_DEAD && dy >= -STICK_DEAD) {
+        last_ms = 0;                 /* 松手：下次重新起算 */
+        return true;
+    }
+
+    now   = osGetTime();
+    lines = last_ms ? (int)(now - last_ms) / 40 : 1;
+    if (lines < 1)
+        return true;                 /* 还不到一行的时间，攒着 */
+    if (lines > 6)
+        lines = 6;                   /* 卡了一下之后别一口气窜出去 */
+    last_ms = now;
+
+    scroll_by_lines(dy < 0 ? lines : -lines);
+    live_flush();
+    return true;
 }
 
 static void chat_handle(u32 down, u32 held)
@@ -3448,15 +3890,27 @@ static void chat_handle(u32 down, u32 held)
      *   "对着空输入框发送"。先在原地把结果并进输入框，再处理按键。 */
     asr_poll();
 
-    /* ★ AI 在等回答：这一屏只认选项页，别的键一律不理。
+    /* ★ AI 在等回答：这一屏只认提问页，别的键一律不理。
      * 不接管的话，用户按 A 会"切到某一格"、按 B 会直接退屏 ——
      * 而屏幕上明明摆着几个选项，看起来像"点了没反应"。 */
-    if (g_ask_opts[0]) {
+    if (g_ask_q[0] || g_ask_opts[0]) {
         const int n = ask_opt_count();
 
-        if (down & KEY_DUP)   { g_ask_sel = (g_ask_sel + n - 1) % n; return; }
-        if (down & KEY_DDOWN) { g_ask_sel = (g_ask_sel + 1) % n; return; }
-        if (down & KEY_A)    { ask_choose(g_ask_sel); return; }
+        if (n > 0) {
+            if (down & KEY_DUP)   { g_ask_sel = (g_ask_sel + n - 1) % n; return; }
+            if (down & KEY_DDOWN) { g_ask_sel = (g_ask_sel + 1) % n; return; }
+        }
+        if (down & KEY_A) {
+            /* 没有选项时 A = "去键盘回答"。
+             * 这里绝不能落到 ask_choose()：那里拿不到第 0 项会直接 return，
+             * 于是按键被吃掉、屏幕上什么都没发生。 */
+            if (n > 0)
+                ask_choose(g_ask_sel);
+            else
+                ask_to_keyboard();
+            return;
+        }
+        if (down & KEY_Y) { ask_to_keyboard(); return; }
         if (down & KEY_B) {
             g_ask_opts[0] = '\0';
             g_ask_q[0]    = '\0';
@@ -3467,9 +3921,15 @@ static void chat_handle(u32 down, u32 held)
             int tx, ty;
             if (app_touch_down(&tx, &ty)) {
                 for (int i = 0; i < n; ++i) {
-                    Rect r = { (float)W_BOT_MARGIN, 56.0f + (float)i * 38.0f,
-                               (float)W_BOT_USABLE, 34.0f, 0 };
+                    Rect r = ask_btn_rect(i);
+
                     if (w_hit(&r, tx, ty)) { ask_choose(i); return; }
+                }
+                /* 没有选项时那颗「键盘输入」按钮占的是第 0 个位置 */
+                if (n == 0) {
+                    Rect r = ask_btn_rect(0);
+
+                    if (w_hit(&r, tx, ty)) { ask_to_keyboard(); return; }
                 }
             }
         }
@@ -3600,10 +4060,13 @@ static void chat_handle(u32 down, u32 held)
          * 这一行把"没反应"和"识别失败"彻底分开 —— 两者在屏上长得一样。 */
         if (zl_edge)
             vlog("zl down");
-        if (zl_edge && g_asr_busy) {
+        if (zl_edge && asr_pending()) {
             /* 上一句还在识别：不重开录音。重开会覆盖 g_asr_pcm 指向的
              * 录音缓冲，而线程正在读它 —— 识别出来的会是两句话的混合。 */
-            app_status_set(S(S0107));
+            /* 不能只把状态行留在"正在识别…"上 —— 用户按了没动静，
+             * 而屏上那句话从上一句说完就在那儿，看起来像"按键根本没反应"。
+             * 必须明确说"是上一句还没回来"。 */
+            app_status_set(S(S1013));
             vlog("zl ignored: asr busy");
             return;
         }
@@ -3680,6 +4143,21 @@ static void chat_handle(u32 down, u32 held)
      */
     if (g_pending) {
         g_pending = false;
+
+        /* ★★ 先把这一帧画出来，再进阻塞请求（2026-12-04）。
+         *
+         *   do_real_send 是**阻塞**的：流式期间靠 on_delta→live_flush 每几十
+         *   毫秒重画一帧，但**首字节到之前**一次都不会画。而这一轮可能是
+         *   "刚点了允许、屏幕刚从确认屏退回来"—— 用户看到的是确认屏那一帧
+         *   定格不动。真机上最坏的一次实测是：等 36 秒一个字节都没回来
+         *   （curl -52 GOT_NOTHING），加上退回非流式的第二趟，屏幕整整
+         *   几分钟纹丝不动 —— 用户只能得出"卡死了"这个结论。
+         *
+         *   这一句把"正在想…"+ 刚压进列表的占位气泡先落到屏上，
+         *   于是同样一段等待，看起来是"它在想"，不是"它死了"。
+         *   代价是一个多余的 r_end/swap，几十微秒。 */
+        app_render();
+
         do_real_send();
         /* 回复已经画出来了。这条回复里如果带着动作，现在才推确认屏 ——
          * 放在这里的理由：do_real_send 是阻塞的，在里面 push 会把刚画好的
@@ -3787,6 +4265,17 @@ static void chat_handle(u32 down, u32 held)
              *   先判它，再交给面板 —— 它是**画在页眉上**的，而页眉
              *   不属于面板内容区，dockui_touch 不会认它。 */
             if (g_tab == 1 && w_hit(&CHAT_BTN_MIC, tx, ty)) {
+                /* ★ 识别还没回来时不许开新录音（2026-12-04）。
+                 *   语音线程正读着 g_out 这块缓冲往上送，这时 voice_start()
+                 *   把它清零重填，送上去的就是**半句旧 + 半句新**。
+                 *   用户看到的现象是"识别出来的话跟我要说的不一样"，
+                 *   而且完全没有规律 —— 这是最难查的一种。
+                 *   ZL 那条路一直有这道闸，这条漏了。 */
+                if (!g_rec && asr_pending()) {
+                    app_status_set(S(S0107));
+                    vlog("mic tap ignored: asr busy");
+                    return;
+                }
                 vlog("mic tap rec=%d", g_rec ? 1 : 0);
                 if (g_rec) { g_touch_arm = false; voice_finish(); }
                 else       { voice_begin(); g_touch_arm = true; }
@@ -4022,16 +4511,40 @@ static void chat_handle(u32 down, u32 held)
  * 而那个屏自己什么都看不见。 */
 static void chat_leave(void)
 {
-    /* 识别线程还在跑就等它收尾：它写的是本文件的静态缓冲，
-     * 人已经离开这一屏也不能让线程继续往里面写。失败路径最多 ~30 秒，
-     * 但那是用户已经放弃这一屏之后的等待，不会卡住界面绘制。 */
-    if (g_asr_busy) {
-        threadJoin(g_asr_th, U64_MAX);
-        threadFree(g_asr_th);
-        g_asr_th   = NULL;
-        g_asr_busy = false;
-        app_note("voice: asr joined on leave");
+    /* ★★ 2026-12-04：这里原来是无条件 `threadJoin(g_asr_th, U64_MAX)`。
+     *   两个问题，都真实发生过：
+     *     ① 一条卡住的识别请求 → "按 B 想退出"这一下**冻死整屏**
+     *        （threadJoin 没有超时接口，它不回来就永远等）；
+     *     ② join 完把 busy 置 false、却没有调 asr_apply ——
+     *        用户刚说完的那句话就这么静默消失。真机 voice.log 里
+     *        的形态是「asr begin 之后没有 asr done」，
+     *        而屏上连个"失败"都不给，用户只会觉得"按了没反应"。
+     *
+     *   现在一个字都不动线程：它写的是本文件的静态缓冲，
+     *   人离开这一屏完全无害；回来之后 asr_poll 照常把结果落地。
+     *   唯一要守住的是"别在它读 g_out 的时候重新录音"——
+     *   那道闸在 ZL 边沿和麦克风钮上（都判 asr_pending()）。
+     */
+    if (asr_pending())
+        app_note("voice: asr still running on leave (lands on re-enter)");
+
+    /* ★★ 2026-12-05：**正在录音就把它停掉**（B-35）。
+     *
+     *   原来离屏不碰采集层：用户按住 ZL 的同时按 B 退出去，MICU 会一直
+     *   采样，环缓冲继续被填 —— 一边白耗电，一边把"这一次的录音"变成
+     *   回来时的一段陈旧音频（正是"发的是以前的内容"那种体感）。
+     *   而且 g_rec 还停在 true，回来再按 ZL 会被"已在录"的闸挡住。
+     *
+     *   这里丢弃而不是收尾上传：人是**离开这一屏**了，不是说完松手 ——
+     *   把他半句话悄悄发出去，比丢掉更失礼。 */
+    if (g_rec) {
+        voice_stop();
+        g_rec = false;
+        g_asr_armed = false;
+        app_note("voice: recording discarded on leave");
     }
+
+    chat_set_tick(NULL, NULL);         /* 离屏即撤销（见 chat_enter） */
     dockui_bind_text(NULL, 0);
     dockui_opt_set_copy(NULL, NULL);   /* 离屏即撤销：别的屏不该看到这一行 */
 }

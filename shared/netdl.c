@@ -67,7 +67,11 @@ bool netdl_fetch(const char *url, const char *dir, const char *name,
 
     f = fopen(tmp, "wb");
     if (!f) {
-        snprintf(out->msg, sizeof out->msg, "建不了临时文件（卡满了？）");
+        /* 原来这里只写"建不了临时文件（卡满了？）"—— 一句把原因**指向错误方向**
+         * 的话。真机上那次失败其实是**目录不存在**，而用户和模型都被告知
+         * "卡满了"，于是模型顺手编出"回收站满了"。
+         * 报错必须带上它真正想写的那个路径：看得见路径，才谈得上排查。 */
+        snprintf(out->msg, sizeof out->msg, "建不了临时文件：%.60s", tmp);
         return false;
     }
 

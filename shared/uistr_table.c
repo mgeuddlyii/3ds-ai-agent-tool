@@ -813,7 +813,7 @@ static const char *const g_zh[] = {
     "仓库里还没有 Key。两条路都行：\n  ① 按 L / 点「新建」——在机器上直接敲一把\n  ② 在电脑上把 Key 粘进 SD 卡的 key.txt，再回这里按 Y 导入",  /* S0798 */
     "还没有给任何游戏设过区域。\\n\\n在对话里让 AI 给某个游戏设区域之后，设过的会出现在这里，方便你随时撤销。",  /* S0799 */
     "这家的地址写死在程序里，改不了。要用自己的服务器，把服务商换成 custom。",  /* S0800 */
-    "L2 可动系统设置；L3 底层；L4 完整系统；L5 最高。往左调会放宽闸门，要按两次才生效。",  /* S0801 */
+    "L2 系统设置；L3 底层；L4 完整系统（越出沙箱要再允许一次）；L5 卡上任意读写。往左降级要按两次。",  /* S0801 */
     "白天 / 黑夜两套配色。黑夜模式降低屏幕亮度对眼睛的刺激，夜里用更舒服。立即生效并保存。",  /* S0802 */
     "当前内置字库是单档 16x16 点阵，此项只记录偏好，要换字号得重新生成字库并重装。",  /* S0803 */
     "0% 为纯平面界面。当前版本尚未启用立体渲染，现在调它只是把偏好存下来。",  /* S0804 */
@@ -829,14 +829,14 @@ static const char *const g_zh[] = {
     "在 status.txt 里写更多字段，排查问题时更有用，正常使用没必要开。",  /* S0814 */
     "选「我已备份」以后就再也不会提示；选「稍后提醒」则每次启动都会在顶部显示一条提醒，直到你按 Y 关掉它。",  /* S0815 */
     "[↑↓] 选择  [X] 改地址  [Y] 读清单  [A] 开始取  [B] 主界面",  /* S0816 */
-    "AI 能动手的边界。L0 只聊天；L1 可写文件；L2 可动系统设置；L3 底层；L4 完整系统；L5 最高。往左调会放宽闸门，要按两次才生效。",  /* S0817 */
+    "AI 能动手的边界。L0 只聊天；L1 只能写沙箱 out/；L2 系统设置；L3 底层；L4 完整系统，越出沙箱要多按一次允许；L5 卡上任意读写。往左降级要按两次。",  /* S0817 */
     "语言",  /* S0818 */
     "L0 对话",  /* S0819 */
     "L1 文件",  /* S0820 */
     "L2 系统",  /* S0821 */
     "L3 底层",  /* S0822 */
     "L4 完整系统",  /* S0823 */
-    "L5 最高",  /* S0824 */
+    "L5 任意读写",  /* S0824 */
     "低",  /* S0825 */
     "中",  /* S0826 */
     "高",  /* S0827 */
@@ -1024,6 +1024,9 @@ static const char *const g_zh[] = {
     "X 操作菜单",  /* S1009 */
     "A 选它　B 先不选",  /* S1010 */
     "AI 服务设置",  /* S1011 */
+    "识别失败 · 服务无响应",  /* S1012 */
+    "上一句还在识别 · 请稍等",  /* S1013 */
+    "已停止 · 保留 %d 字节",  /* S1014 */
 };
 
 static const char *const g_en[] = {
@@ -1827,7 +1830,7 @@ static const char *const g_en[] = {
     "No keys in the store yet. Either way works:/n  1. Press L / tap New — type one right here\n  2. Paste the key into key.txt on the SD card via a PC, then come back and press Y to import",  /* S0798 */
     "No game has had a region set yet.\n\nAfter you ask the AI to set a region for a game in chat, it shows up here so you can undo it any time.",  /* S0799 */
     "This provider's URL is compiled in and cannot change. To use your own server, set the provider to custom.",  /* S0800 */
-    "L2 can change system settings; L3 low-level; L4 full system; L5 highest. Left loosens a gate; it takes two presses to take effect.",  /* S0801 */
+    "L2 system settings; L3 low-level; L4 full system (escaping the sandbox needs one more allow); L5 full read/write on the card. Left lowers and takes two presses.",  /* S0801 */
     "Two colour sets: day and night. Night lowers screen brightness, which is easier on the eyes at night. Applies at once and saves.",  /* S0802 */
     "The built-in font is a single 16x16 bitmap size, so this only stores the preference; changing the size means regenerating the font and reinstalling.",  /* S0803 */
     "0% is a plain flat interface. This build has no stereo rendering yet, so changing it now only stores the preference.",  /* S0804 */
@@ -1843,14 +1846,14 @@ static const char *const g_en[] = {
     "Writes more fields into status.txt, which helps when debugging; no reason to leave it on in normal use.",  /* S0814 */
     "Picking 'I have backed up' means no more prompts; picking 'Remind me later' shows a bar at the top on every launch, until you turn it off with Y.",  /* S0815 */
     "[UD]Sel [X]Addr [Y]List [A]Go [B]Home",  /* S0816 */
-    "How far the AI may act. L0 chat only; L1 can write files; L2 can change system settings; L3 low-level; L4 full system; L5 highest. Left loosens a gate; it takes two presses to take effect.",  /* S0817 */
+    "How far the AI may act. L0 chat only; L1 may write the sandbox only; L2 system settings; L3 low-level; L4 full system, escaping the sandbox needs one more allow; L5 full read/write on the card. Left lowers and takes two presses.",  /* S0817 */
     "Language",  /* S0818 */
     "L0 Chat",  /* S0819 */
     "L1 Files",  /* S0820 */
     "L2 System",  /* S0821 */
     "L3 Low-level",  /* S0822 */
     "L4 Full system",  /* S0823 */
-    "L5 Highest",  /* S0824 */
+    "L5 Full R/W",  /* S0824 */
     "Low",  /* S0825 */
     "Medium",  /* S0826 */
     "High",  /* S0827 */
@@ -2038,6 +2041,9 @@ static const char *const g_en[] = {
     "X actions",  /* S1009 */
     "A pick   B skip",  /* S1010 */
     "AI service",  /* S1011 */
+    "ASR failed · no response",  /* S1012 */
+    "Still transcribing · please wait",  /* S1013 */
+    "Stopped · %d bytes kept",  /* S1014 */
 };
 
 /* 供 uistr.c 用（数组本体是 static，只有这几个能出去） */

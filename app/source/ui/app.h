@@ -143,3 +143,17 @@ void        app_act_result_clear(void);
 void        app_act_event_set(const char *text);
 const char *app_act_event_take(void);
 void        app_act_event_clear(void);
+
+/* ---- 动作做完之后「自动再跑一轮」的信号 ----
+ *
+ * ★ 为什么必须有这个东西（2026-12-04 用户投诉"它问完问题后就不继续工作了"）：
+ *   动作结果只是躺在那份缓冲里，等**下一轮请求**拼进 system 消息。
+ *   可"下一轮请求"没人发起 —— 用户不开口，模型就永远看不到那份结果，
+ *   于是它的下一句话永远不来。整条多步干活的链子断在这里，
+ *   而屏幕上看起来像是"模型懒"，实际是一次请求都没发出去。
+ *
+ *   语义：确认屏执行完（允许/拒绝都算）置上，对话屏进屏时**取走即清**并发一轮。
+ *   取走即清是必须的：留在那儿的话，用户下一次正常发送会白跑一轮。
+ */
+void app_auto_continue_set(bool on);
+bool app_auto_continue_take(void);

@@ -65,6 +65,20 @@ typedef struct {
      * 症状是它回答「我看不到你上一个任务」。
      * 调用方把这里的值回填进下一次请求的 ctx.conversation_id 即可。 */
     char conversation_id[32];
+    /* ★ 2026-12-05：**用户主动叫停了这次请求**（B-23/B-30）。
+     *
+     *   以前底层把这种情况改写成 `ok = true; http_code = 200;` ——
+     *   于是界面以为这是一次正常完成：从半截回复里照常解析动作
+     *   （刚点停止，确认屏又弹出来）、状态行报"HTTP 200 + N 字节"、
+     *   而"已停止"那句只活不到一帧就被覆盖掉。
+     *
+     *   现在真实结果保留（ok 仍为 true，因为"收多少算多少"是对的），
+     *   但用这个标志说清"它是被叫停的，不是说完的"。界面据此：
+     *     · 已收到的正文照常落地（那是用户眼前的东西）；
+     *     · **不执行**动作、不弹确认屏；
+     *     · 状态行最后写"已停止"。
+     *   http_code 不再伪造 200 —— 保留真实值，验收脚本才抓得到中断。 */
+    bool stopped;
 } ChatResult;
 
 /* ---- 上下文（多轮对话 + 人设）----
@@ -135,6 +149,19 @@ bool chat_completion(const char *provider_name, const char *model,
  * 回复写进 out->reply（上限 CHAT_REPLY_MAX，超出就停止累积但继续读干净
  * body —— 关 context 前必须读干净，否则 httpcCloseContext 会卡住）。 */
 typedef bool (*ChatStreamFn)(const char *delta, bool reasoning, void *user);
+
+/* 请求进行中的心跳（可为 NULL 取消）。见 chatapi.c 里那大段说明。
+ *
+ * 为什么要有：一次聊天请求阻塞主循环几十秒，其间 hidScanInput()
+ * 一次都不跑 —— 用户推摇杆没反应，屏幕上只是慢慢吐字，观感是"卡死"。
+ * 传输层的心跳回调是这条链上**唯一**"没数据也周期执行"的位置。
+ *
+ * 约定：
+ *   · 回调里只做**轻量**的事（读键、动一个偏移、必要时重画一帧）；
+ *     它跑在 curl 的读取循环里，做重活会直接拖慢传输；
+ *   · 返回 false = 用户叫停，请求按"被叫停"收尾（已收到的内容保留）；
+ *   · 全局只有一个注册者（对话屏），重复注册会顶掉前一个。 */
+void chat_set_tick(bool (*fn)(void *user), void *user);
 
 bool chat_completion_stream(const char *provider_name, const char *model,
                             int thinking,

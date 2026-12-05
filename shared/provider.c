@@ -21,6 +21,12 @@ static const ProviderDef TABLE[] = {
         /* 官方「深度思考」文档：thinking.type + reasoning_effort（low/medium/high/max）。
          * 另注明 medium 会映射成 high —— 也就是说中档实际等于高档，但我们照发。 */
         .think         = PROVIDER_THINK_TYPE_EFFORT,
+        /* 官方「联网工具」文档（api-docs.deepseek.com/guides/web_tools）：
+         * 在 chat/completions 里声明 tools:[{"type":"deepseek_web_search"}]
+         * 之后**由服务端自己决定要不要搜**，搜完带引用作答 —— 设备侧
+         * 不用发第二个请求。$0.75/千次，比让模型瞎猜便宜得多。
+         * 这正是用户问的"它 API 原生就支持联网搜索"。 */
+        .web           = true,
     },
     {
         .name          = "zhipu",

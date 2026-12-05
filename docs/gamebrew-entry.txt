@@ -1,0 +1,70 @@
+3DS AI Agent Tool — GameBrew page draft
+========================================
+How to use: log in on gamebrew.org (account needed), open
+https://www.gamebrew.org/index.php?title=3DS_AI_Agent_Tool&action=edit
+copy the infobox from the Gemini3DS page (Edit -> select the {{Infobox homebrew ...}}
+block at the top) and change the values, then paste everything below it.
+
+Infobox values:
+  title    = 3DS AI Agent Tool
+  type     = Other
+  author   = acrac
+  version  = 0.99.6
+  licence  = MIT
+  download = https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases
+  source   = https://github.com/mgeuddlyii/3ds-ai-agent-tool
+  image    = upload icon.png from the repo root
+
+
+---- page body ----
+
+'''3DS AI Agent Tool''' is a chat client for the New Nintendo 3DS family. It talks to
+LLM providers directly from the console over Wi-Fi. No PC in the middle, no self-hosted
+server, no proxy app.
+
+== Features ==
+* Streaming chat, Chinese and English interface
+* Several providers out of the box: DeepSeek, Zhipu, Kimi, Qwen, Doubao, plus a custom
+  base URL for anything else that speaks the same API
+* API keys stored on the SD card, up to 8 of them, switchable on screen
+* Voice input: hold ZL, speak, release
+* Model-driven actions (install a file, change a setting) - every single one needs an A
+  press before it runs
+* Built-in viewer for a subset of HTML, good enough for guides and docs
+* FTP client to pull files from a PC, with a progress bar
+* Lists the .3gx plugins under luma/plugins and toggles them
+
+== Requirements ==
+* New 3DS / New 3DS XL / New 2DS XL. The old 3DS is not supported: 128 MB RAM, and no
+  ZL / ZR buttons, which the voice input needs
+* Luma3DS 13 or newer
+* An API key from one of the supported providers
+
+== Installation ==
+'''3dsx''': copy to /3ds/ on the SD card, launch from the Homebrew Launcher.
+'''cia''': install with FBI.
+Settings and chat history live in /3ds/aiconsole/.
+
+== Controls ==
+* D-pad / touch: move around
+* A: confirm, and open the keyboard where there is a text field
+* B: back
+* Y: send (while the keyboard is open)
+* ZL (hold): voice input
+* SELECT: switch phrase set
+
+== Notes ==
+This is a beta. The config format may still change between versions.
+
+== Changelog ==
+'''0.99.6'''
+* Plugin settings page: pick which key and which model a plugin uses
+* Fixed an empty key list and a slow plugin page
+* Doubao image upload path moved to C
+
+== External links ==
+* GitHub: https://github.com/mgeuddlyii/3ds-ai-agent-tool
+* Releases: https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases
+
+[[Category:3DS homebrew applications]]
+[[Category:AI-assisted homebrews]]

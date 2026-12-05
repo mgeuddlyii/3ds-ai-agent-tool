@@ -193,8 +193,19 @@ bool projects_remove(int i)
             (size_t)(s_n - i - 1) * sizeof s_proj[0]);
     --s_n;
 
+    /* ★★ 2026-12-05：活动项要**跟着它自己走**，不是只夹上界（B-24）。
+     *
+     *   删掉的若是"活动项之前"那一条，活动项的实际对象没变，只是序号
+     *   前移了一格 —— 这时 s_active 必须跟着 --。只做上界夹取的话：
+     *   3 个项目、当前第 2 个（乙），删掉第 1 个（甲）后 s_active 仍是 1，
+     *   而 1 号位置现在已经是丙 → 面板高亮丙、配置里还是乙的模型、
+     *   新消息写进丙的历史。三者同时错位，且没有任何一处报错。 */
+    if (i < s_active)
+        --s_active;
     if (s_active >= s_n)
         s_active = s_n - 1;
+    if (s_active < 0)
+        s_active = 0;
 
     save();
     return true;

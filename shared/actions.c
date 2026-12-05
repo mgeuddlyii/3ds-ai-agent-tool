@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>   /* strtol —— 严格解析整数（自己先逐位验过字符） */
 #include <string.h>
+#include <strings.h>   /* strncasecmp —— 判 sdmc:/ 前缀不分大小写 */
 
 #include "netdl.h"
 #include <strings.h>   /* strcasecmp —— 判 .cia 后缀用（大小写不敏感） */
@@ -199,6 +200,94 @@ const char *actions_detail(ActionId id)
  * 注意这层校验与"拼路径的人不是模型"是**两道独立的防线** ——
  * 就算哪天这层被绕过，模型也仍然只能待在沙箱目录里。
  * ----------------------------------------------------------------------- */
+/* name_ok 定义在下面（它是老函数，不想为这个改动去挪它），
+ * 但 file_name_ok 要用它 —— 先声明一下，别让编译器猜签名。 */
+static bool name_ok(const char *n);
+
+/* ---- 安全等级：对"能写到哪"的影响（见 actions.h 的完整说明）---- */
+static int g_act_level = 3;         /* 保守默认：没喂过等级就按"只在沙箱"算 */
+
+void actions_set_level(int lv)
+{
+    if (lv < 0) lv = 0;
+    if (lv > 5) lv = 5;
+    g_act_level = lv;
+}
+
+int actions_level(void) { return g_act_level; }
+
+bool actions_name_is_abs(const char *n)
+{
+    return n && strncasecmp(n, "sdmc:/", 6) == 0;
+}
+
+bool actions_req_outside(const ActionReq *r)
+{
+    if (!r)
+        return false;
+    if (actions_name_is_abs(r->name))
+        return true;
+    if (r->id == ACT_FILE_RENAME && actions_name_is_abs(r->to))
+        return true;
+    return false;
+}
+
+/* 绝对路径的守卫。返回 false 时 msg 里是**能照着改**的那句话。
+ *
+ * 判据顺序刻意是"等级 → 分区 → .. 段 → 形态"：模型最常犯的错是
+ * "以为有了等级就能写 nand"，所以分区那条要说在形态前面，
+ * 否则它会把"路径不合法"理解成"再拼一下就行"。 */
+static bool abs_path_ok(const char *p, char *msg, size_t cap)
+{
+    const char *q;
+    size_t      n;
+
+    if (g_act_level < 4) {
+        snprintf(msg, cap,
+                 "现在安全等级是 L%d，只能写沙箱 out/。"
+                 "要动卡上别的位置，得把等级调到 L4（要你允许）或 L5。",
+                 g_act_level);
+        return false;
+    }
+    if (!actions_name_is_abs(p)) {
+        snprintf(msg, cap,
+                 "只能动 SD 卡：路径要以 sdmc:/ 开头。"
+                 "nand:/、twln:/ 这些是系统分区，任何等级都不写。");
+        return false;
+    }
+    /* 逐段找 ".."：sdmc:/a/../../nand/x 这种拼法能绕过前缀检查，
+     * 而前缀检查是这里唯一的护栏。 */
+    for (q = p; *q; ) {
+        const char *slash = strchr(q, '/');
+        if (q[0] == '.' && q[1] == '.' &&
+            (q[2] == '/' || q[2] == '\0')) {
+            snprintf(msg, cap, "路径里不许有 ..（不能跳目录）");
+            return false;
+        }
+        if (!slash)
+            break;
+        q = slash + 1;
+    }
+    n = strlen(p);
+    if (n < 7) {                    /* "sdmc:/" 本身就到底了 */
+        snprintf(msg, cap, "路径不完整，只给了 sdmc:/ —— 补上文件/目录名");
+        return false;
+    }
+    if (n >= 180) {
+        snprintf(msg, cap, "路径太长（%d 字节，上限 179）", (int)n);
+        return false;
+    }
+    return true;
+}
+
+/* 文件类动作的 name 到底是"沙箱里的名字"还是"卡上的绝对路径"。 */
+static bool file_name_ok(const char *name, char *msg, size_t cap)
+{
+    if (actions_name_is_abs(name))
+        return abs_path_ok(name, msg, cap);
+    return name_ok(name);
+}
+
 static bool name_ok(const char *n)
 {
     size_t len;
@@ -296,34 +385,69 @@ static void trim(char *s)
 static bool arg_get(const char *hdr, const char *key, char *out, size_t cap)
 {
     const char *p;
-    size_t      n;
+    size_t      kl;
 
     if (!out || cap == 0)
         return false;
-    p = strstr(hdr, key);
-    if (!p)
-        return false;               /* 键不存在 —— out 原样不动 */
+    kl = strlen(key);
+    if (kl == 0)
+        return false;
 
-    p += strlen(key);
-    n = strcspn(p, " \t\r\n");
-    /* ★ 2026-10-30 修：原来这里有个 `char tmp[ACT_NAME_MAX + 8]`（72 字节），
-     *   超过就整条丢弃。文件名够用，但 **URL 动不动就一百多个字符** ——
-     *   file.fetch 的地址全被当成"太长"扔掉，动作执行时报"只接受 http/https"，
-     *   看起来像地址没填，实际是被这个缓冲吃了。
-     *   现在直接写进调用方的 out，长度上限只由 out 的容量决定。 */
-    if (n == 0 || n >= cap)
-        return false;               /* 空值或真的放不下 —— 一个字都不写 */
+    /* ★★ 2026-12-05：从 `strstr` 改成**按 token 精确匹配**（B-25）。
+     *
+     *   原来 `p = strstr(hdr, key)` 是从第一个字符起做子串搜索，而键值串里
+     *   恰好有一个**值本身可以含 '=' 的字段**：`url=`。于是一条
+     *     `url=https://x.com/d?name=evil name=real.3dsx install=1`
+     *   里 `strstr(hdr,"name=")` 先命中 URL 里的那个 `name=`，取到 `evil`。
+     *   `to=`（rename）、`install=` 同理。
+     *
+     *   为什么不用"strstr 之后回溯边界"：边界判断会被 '=' 两侧的引号、
+     *   转义、URL 的百分号再咬一次，越修越脆。按空白切 token 之后，
+     *   "键名必须从 token 第一个字符开始"是天然的，不需要额外判断。
+     *   ⚠️ 前提是值里不含空白 —— 与参数格式的约定一致（含空格要编码）。
+     *
+     * ★ 2026-10-30 那条教训保留：**不要用固定小缓冲**。URL 动不动一百多字符，
+     *   早期的 `char tmp[72]` 把整个 fetch 地址当"太长"扔掉，
+     *   报错却是"只接受 http/https" —— 一句指向错误方向的话。 */
+    for (p = hdr; p && *p; ) {
+        const char *e;
+        size_t      n;
 
-    memcpy(out, p, n);
-    out[n] = '\0';
-    return true;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+            ++p;
+        if (!*p)
+            break;
+
+        e = p + strcspn(p, " \t\r\n");
+
+        if ((size_t)(e - p) >= kl && strncmp(p, key, kl) == 0) {
+            n = (size_t)(e - (p + kl));
+            if (n == 0 || n >= cap)
+                return false;       /* 空值或真的放不下 —— 一个字都不写 */
+            memcpy(out, p + kl, n);
+            out[n] = '\0';
+            return true;
+        }
+        p = e;
+    }
+    return false;                   /* 键不存在 —— out 原样不动 */
 }
 
 ActionId actions_parse(const char *reply, char *clean, size_t clean_cap,
                        ActionReq *out)
 {
     const char *p, *hdr_end, *body, *tail, *after;
-    char        hdr[512];       /* 要装得下 file.fetch 的整条 URL（含参数） */
+    /* ★ 2026-12-05：512 → 640（B-32）。
+     *
+     *   各字段的上限是定死的：url 256 + name 60 + sha256 64 + install 10，
+     *   再加动作名与分隔符约 410 —— 512 在"URL 顶满 + 其它参数齐全"时
+     *   只剩 100 字节余量，一旦模型多给几个参数（比如 locale.set 的
+     *   tid/region/lang）就越界，而越界的处理是 `goto none`：
+     *   **动作静默消失**，没有确认屏、没有日志，用户只看到回复里说
+     *   "我来帮你改"，然后什么都没发生。
+     *   640 是那些定长字段之和的 1.5 倍以上，正常不可能超。
+     *   （真的超了仍然走 none：宁可丢掉，也不拿半截 URL 去下载。） */
+    char        hdr[640];
     size_t      hlen, bn, pre, rest;
 
     if (clean && clean_cap)
@@ -469,9 +593,41 @@ ActionId actions_parse(const char *reply, char *clean, size_t clean_cap,
                 if (bs) {
                     ++bs;
                     bl = strcspn(bs, "?#");
-                    if (bl > 0 && bl <= ACT_NAME_MAX) {
-                        memcpy(out->name, bs, bl);
-                        out->name[bl] = '\0';
+
+                    /* ★★ 2026-12-05：超长要**截断**，不是留空（B-31）。
+                     *
+                     *   原来 `bl <= ACT_NAME_MAX` 才写 name，超了就不写 ——
+                     *   于是 name 是空串，netdl_fetch 的 `!name || !*name`
+                     *   分支失败，文案跟"地址不合法"几乎一样。用户看到的是
+                     *   "下载失败"，真因却是"文件名太长"。而现实中 CDN 下发的
+                     *   带哈希的长文件名非常常见，这不是边角情况。
+                     *
+                     *   截断时**保住扩展名**：后缀是安装器分流（.cia / .3dsx）
+                     *   的唯一判据，砍掉尾巴等于把一个 CIA 包变成未知类型。 */
+                    if (bl > 0) {
+                        if (bl <= ACT_NAME_MAX) {
+                            memcpy(out->name, bs, bl);
+                            out->name[bl] = '\0';
+                        } else {
+                            const char *dot = NULL;
+                            size_t      i;
+
+                            for (i = 0; i < bl; ++i)
+                                if (bs[i] == '.')
+                                    dot = bs + i;
+
+                            if (dot && (size_t)(bs + bl - dot) < ACT_NAME_MAX) {
+                                size_t ext  = (size_t)(bs + bl - dot); /* 含 '.' */
+                                size_t head = ACT_NAME_MAX - ext;
+
+                                memcpy(out->name, bs, head);
+                                memcpy(out->name + head, dot, ext);
+                                out->name[ACT_NAME_MAX] = '\0';
+                            } else {
+                                memcpy(out->name, bs, ACT_NAME_MAX);
+                                out->name[ACT_NAME_MAX] = '\0';
+                            }
+                        }
                     }
                 }
             }
@@ -766,6 +922,23 @@ bool actions_needs_double_confirm(ActionId id)
     return id == ACT_TRASH_PURGE;
 }
 
+/* 这条**具体请求**要不要"再按一次"。
+ *
+ *   为什么不复用 actions_needs_double_confirm(id)：那个只看动作名，
+ *   而"越界写"只有在**这条请求带了绝对路径**时才成立 ——
+ *   同一个 file.write，写 out/ 里就是普通动作，写 sdmc:/DCIM 就得再问一次。
+ *
+ *   L4 的"经过允许可以通过"就落在这儿：用户第一次按 A 只是上膛，
+ *   第二次才真的越界写。L5 不设这一道（用户明确要求 L5 任意读写）。 */
+bool actions_req_double(const ActionReq *r)
+{
+    if (!r)
+        return false;
+    if (actions_needs_double_confirm(r->id))
+        return true;
+    return actions_req_outside(r) && actions_level() == 4;
+}
+
 bool actions_check_fileop(const ActionReq *req, char *msg, size_t msg_cap)
 {
     if (!req || !msg || msg_cap == 0)
@@ -777,10 +950,14 @@ bool actions_check_fileop(const ActionReq *req, char *msg, size_t msg_cap)
             snprintf(msg, msg_cap, "要写明删哪个文件（name= 文件名）");
             return false;
         }
-        if (!name_ok(req->name)) {
-            snprintf(msg, msg_cap,
-                     "文件名不合法，已拦下：%.40s（不能带 / \\ : 或 ..）",
-                     req->name);
+        if (!file_name_ok(req->name, msg, msg_cap)) {
+            /* 纯名字 → 只能是文件名；绝对路径 → 走等级/分区/.. 的守卫。
+             * 两条路的拒绝理由分别由各自产生，**不要**在这里统一成一句话：
+             * "文件名不合法"和"等级不够"要改的地方完全不同。 */
+            if (!msg[0])
+                snprintf(msg, msg_cap,
+                         "文件名不合法，已拦下：%.40s（不能带 / \\ : 或 ..）",
+                         req->name);
             return false;
         }
         /* 回收站本身不许被删：它被清空之后，前面删掉的东西就真的找不回来了，
@@ -957,6 +1134,9 @@ bool actions_check_readonly(const ActionReq *req, char *msg, size_t msg_cap)
          * 不该为这个报"参数不合法"。 */
         if (!req->key[0])
             return true;
+        /* 绝对路径：就是"列卡上某个目录"。等级/分区/.. 三条走同一套守卫。 */
+        if (actions_name_is_abs(req->key))
+            return abs_path_ok(req->key, msg, msg_cap);
         for (i = 0; i < SANDBOX_SUBDIRS_N; ++i)
             if (!strcmp(SANDBOX_SUBDIRS[i], req->key))
                 return true;
@@ -967,7 +1147,7 @@ bool actions_check_readonly(const ActionReq *req, char *msg, size_t msg_cap)
     }
 
     if (req->id == ACT_FILE_READ) {
-        if (!name_ok(req->name)) {
+        if (!file_name_ok(req->name, msg, msg_cap)) {
             /* 拦截理由要写清是**路径穿越**，而不是"文件名格式不对" ——
              * 模型拼出 ../ 时需要知道它错在哪一类问题上。 */
             snprintf(msg, msg_cap,
@@ -1220,18 +1400,38 @@ bool actions_run(const ActionReq *req, char *msg, size_t cap)
             return false;
         }
 
-        /* 16MB 上限：3DS 的卡不是仓库，一个手滑的地址不该把卡写满。 */
-        if (!netdl_fetch(u, "sdmc:/3ds/aiconsole/pkgs", name,
-                         16u * 1024u * 1024u, req->sha256[0] ? req->sha256 : NULL, &r)) {
-            snprintf(msg, cap, "%s", r.msg);
-            return false;
+        /* ★★ 2026-12-04：这里原来写死 `sdmc:/3ds/aiconsole/pkgs`，
+         *   而那个目录**从来没人建过** —— 于是 fopen(".../pkgs/x.partial")
+         *   必然失败，netdl 报"建不了临时文件（卡满了？）"。
+         *   真机 action.log 的原话：
+         *     FAIL | 下载文件 | name=apotris.3dsx | 建不了临时文件（卡满了？）
+         *   用户看到的是"它说下载做不到"，模型看到的是"卡满了"，
+         *   于是它转头编出"沙箱回收站满了"这种理由（回收站压根不存在）。
+         *
+         *   两件事一起修：
+         *     ① 下之前先把目录建出来（不存在 = 不是错，是没建）；
+         *     ② 落点跟 `install` 走 —— 不装就落沙箱 out/（用户在「文件」格里
+         *        看得见），要装才落 pkgs/（那是安装器唯一认的地方）。
+         *        原来的实现不管装不装都塞 pkgs/，与手册里
+         *        "落地永远是沙箱 out/" 直接矛盾。 */
+        {
+            const char *dir = req->install_after ? "sdmc:/3ds/aiconsole/pkgs"
+                                                 : ACT_DIR;
+            util_mkdirs(dir);
+
+            /* 16MB 上限：3DS 的卡不是仓库，一个手滑的地址不该把卡写满。 */
+            if (!netdl_fetch(u, dir, name, 16u * 1024u * 1024u,
+                             req->sha256[0] ? req->sha256 : NULL, &r)) {
+                snprintf(msg, cap, "%s", r.msg);
+                return false;
+            }
         }
         if (req->install_after) {
             bool     is_cia = (bl > 4) && (strcasecmp(name + bl - 4, ".cia") == 0);
             PkgState ps;
             char     sub[160];
 
-            sub[0] = ' ';
+            sub[0] = '\0';      /* B-29: 源码里原本是一个**字面 NUL**，以后 grep/diff 会把整个文件当二进制 */
             /* 摘要用**刚下下来的那份**，不是模型给的 —— 这样"下的就是装的"。 */
             ps = is_cia ? pkg_install_cia(name, r.sha256, sub, sizeof sub)
                         : pkg_install(name, r.sha256, sub, sizeof sub);
@@ -1245,7 +1445,16 @@ bool actions_run(const ActionReq *req, char *msg, size_t cap)
             return true;
         }
 
-        snprintf(msg, cap, "%s → pkgs/%s（%.8s…）", r.msg, name, r.sha256);
+        /* ★★ 2026-12-05：回报里的落点必须**跟真实落点一致**（B-26）。
+         *
+         *   原来不管装不装都写死 "→ pkgs/"，而上面已经按 install 分流过了：
+         *   不装的时候文件其实在 out/。用户去「文件」格翻 pkgs 找不到，
+         *   只会得出"它根本没下下来"；模型下一轮又会重发一次 fetch，
+         *   或者去装一个不在 pkgs 里的东西然后失败。
+         *
+         *   确认屏能看到的、模型能看到的、卡上真实存在的，必须是同一个位置。 */
+        snprintf(msg, cap, "%s → %s%s（%.8s…）", r.msg,
+                 req->install_after ? "pkgs/" : "out/", name, r.sha256);
         return true;
     }
 
@@ -1343,7 +1552,21 @@ bool actions_run(const ActionReq *req, char *msg, size_t cap)
         return false;
     }
 
-    if (!name_ok(req->name)) {
+    /* ★★ 2026-12-04：这一处是"第 4 道闸"的新落点。
+     *
+     *   用户定的口径：L5 任意读写、L4 沙箱内（经允许可越界）、L3 以下只在沙箱。
+     *   所以 name 现在有**两种**合法形态：
+     *     · 纯文件名          → 沙箱 out/，与以前完全一样；
+     *     · sdmc:/ 开头的绝对路径 → 越界写，由 abs_path_ok 按等级放行。
+     *   判据集中在 file_name_ok 里，不在这里再写一遍 ——
+     *   同一个判断写两处，迟早有一处松掉，而松掉的那处就是洞。
+     */
+    bool outside = actions_name_is_abs(req->name);
+
+    if (outside) {
+        if (!abs_path_ok(req->name, msg, cap))
+            return false;
+    } else if (!name_ok(req->name)) {
         /* 拦住之后要**说清楚拦的是什么** —— 用户看到的是
          * "AI 想写一个名字不对劲的文件，被拦下了"，
          * 而不是一个不知从哪来的失败。 */
@@ -1360,17 +1583,44 @@ bool actions_run(const ActionReq *req, char *msg, size_t cap)
      * 是**另一个路径**。今天算下来只要 95 字节（目录 33 + 斜杠 1 + 名字 60 + 结束符），
      * 192 够用得很 —— 但"够用"是个会随常量变化而失效的假设，
      * 而这里的失效方式恰好是"写到别的文件去"。宁可显式拒绝。 */
-    n = snprintf(path, sizeof path, "%s/%s", ACT_DIR, req->name);
-    if (n < 0 || n >= (int)sizeof path) {
-        snprintf(msg, cap, "路径太长，已拦下");
-        return false;
-    }
-
-    /* 再核一遍前缀：万一哪天 name_ok 被人改松了（比如允许 ':'），
-     * 这里能兜住 —— 两道独立的防线，不靠同一处判断。 */
-    if (strncmp(path, ACT_DIR "/", strlen(ACT_DIR) + 1) != 0) {
-        snprintf(msg, cap, "路径跑出沙箱了，已拦下");
-        return false;
+    if (outside) {
+        /* 绝对路径原样用（上面已经过 abs_path_ok：等级、分区、.. 都验过）。
+         * 仍然要核一次前缀 —— 那是最后一道，且与 abs_path_ok 互相独立。 */
+        n = snprintf(path, sizeof path, "%s", req->name);
+        if (n < 0 || n >= (int)sizeof path) {
+            snprintf(msg, cap, "路径太长，已拦下");
+            return false;
+        }
+        if (!actions_name_is_abs(path)) {
+            snprintf(msg, cap, "路径跑出 SD 卡了，已拦下");
+            return false;
+        }
+        /* 越界写要自己保证父目录在：sdmc:/DCIM/AI/note.txt 里的 AI/
+         * 通常**不存在**，而 fopen 只会给一句 "No such file"，
+         * 用户看到的却是"写不进去 —— 卡满了还是写保护？"
+         * —— 一句指向完全错误方向的话。 */
+        {
+            char dir[192];
+            char *slash;
+            snprintf(dir, sizeof dir, "%s", path);
+            slash = strrchr(dir, '/');
+            if (slash && slash != dir) {
+                *slash = '\0';
+                util_mkdirs(dir);
+            }
+        }
+    } else {
+        n = snprintf(path, sizeof path, "%s/%s", ACT_DIR, req->name);
+        if (n < 0 || n >= (int)sizeof path) {
+            snprintf(msg, cap, "路径太长，已拦下");
+            return false;
+        }
+        /* 再核一遍前缀：万一哪天 name_ok 被人改松了（比如允许 ':'），
+         * 这里能兜住 —— 两道独立的防线，不靠同一处判断。 */
+        if (strncmp(path, ACT_DIR "/", strlen(ACT_DIR) + 1) != 0) {
+            snprintf(msg, cap, "路径跑出沙箱了，已拦下");
+            return false;
+        }
     }
 
     f = fopen(path, "wb");
@@ -1389,7 +1639,12 @@ bool actions_run(const ActionReq *req, char *msg, size_t cap)
         return false;
     }
 
-    snprintf(msg, cap, "已创建 3ds/aiconsole/out/%s（%d 字节）",
-             req->name, (int)got);
+    /* 回报里必须给**真实落点**：越界写的时候，用户和模型都只看得见这句话，
+     * 而"已创建 xxx"如果只写文件名，谁都不知道它到底落在卡的哪里。 */
+    if (outside)
+        snprintf(msg, cap, "已创建 %s（%d 字节）", path, (int)got);
+    else
+        snprintf(msg, cap, "已创建 3ds/aiconsole/out/%s（%d 字节）",
+                 req->name, (int)got);
     return true;
 }
