@@ -1,13 +1,11 @@
-# 发布文案 · 定稿版（2026-12-06 · rev2）
+# 发布文案 · 定稿版（2026-12-06 · rev3）
 
-> **rev2 变更**：删掉全部「离线攻略 / 本地模型 / 211 款游戏 / 1.18M 参数 / BM25」内容。
-> 该功能未完成，**留作后续版本更新时再宣传**。改完后主卖点换成「AI 能请求、但不能执行」的审批模型。
-> 连带影响：`r/LocalLLaMA` 那条线**暂缓**——它的整个切口就是「1.18M 参数塞进 256MB」，没有这个就没得讲。
+> **rev3 变更**：全文改写去 AI 味。删掉破折号堆叠、三段式并列、"The part I'd
+> point people at"、"Three things sit under that"、"silent wrongness" 这类
+> 只有模型会写的结构。改成短句、口语连接词、不整齐的分段。
+> rev2 变更：撤掉全部离线攻略 / 本地模型内容（该功能未完成，留作后续版本）。
 
 目标版本 **v0.99.9**：https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.9
-
-口径：**招测试的人**，不是发布作品。
-不含任何帧率、延迟、性能数字 —— 没在真机上实测过。
 
 ---
 
@@ -17,19 +15,20 @@
 |---|---|---|
 | 1 | 真机跑通：超 50 条消息后发送 / 发完立刻推摇杆 / 让 AI 提权到 L5 被拒 | ⬜ 未做 |
 | 2 | 截图换成英文界面（现在 5 张全是中文） | ⬜ 未做 |
-| 3 | GBAtemp 账号登录 | 🟡 进行中 |
+| 3 | GBAtemp 审核放行 | 🟡 排队中 |
 
 ---
 
-## A. GBAtemp 首发（BB code，直接粘贴）
+## A. GBAtemp（BB code，直接粘贴）
 
-**版块**：Nintendo 3DS → 前缀选 **Homebrew app**
+**版块**：Nintendo 3DS
 **地址**：https://gbatemp.net/forums/nintendo-3ds.199/post-thread
+**已发**：https://gbatemp.net/threads/beta-3ds-ai-agent-tool-an-ai-agent-on-your-console-with-an-approval-gate-testers-wanted.687302/
 
 **标题：**
 
 ```
-[Beta] 3DS AI Agent Tool — an AI agent on your console, with an approval gate (testers wanted)
+[Beta] 3DS AI Agent Tool - an AI agent on the 3DS, looking for testers
 ```
 
 **正文：**
@@ -37,94 +36,75 @@
 ```
 Hi,
 
-I've been building a homebrew app that puts an AI agent on a New 3DS. Everything
-runs on the console — the HTTP client, the streaming parser, the tool-calling
-loop, the software renderer. Plain C on devkitARM.
+I made a homebrew app that runs an AI agent on a New 3DS. Everything is on the
+console: TLS, SSE parsing, the tool call loop, the software renderer. Plain C,
+devkitARM.
 
-This is an early beta and I'm mainly looking for testers, not users yet.
+It's an early beta. I'm after testers, not users. Some things aren't done yet,
+list at the bottom.
 
-[B]The part I'd point people at: the model can ask, but it can't do[/B]
+What I actually care about here is the action system.
 
-The agent can request actions — write a file, list a folder, change a setting,
-fetch a URL. None of them happen on their own. Every request lands on a
-confirmation screen showing the real resolved path, and it waits for A.
+The model can ask to do things. Write a file, list a folder, change a setting,
+fetch a URL. It can't do any of it by itself. Every request stops on a
+confirmation screen that shows the real path, and waits for A.
 
-Three things sit under that:
+Actions come from a compile-time whitelist, so it can't make one up. The model
+never gives a path either, the app resolves it. And there's a security level
+(L1-L5) for what it's even allowed to ask for. It can't raise its own level.
 
-[LIST]
-[*]actions come from a compile-time whitelist — the model can't invent one
-[*]the model never supplies a path; the app resolves it
-[*]a security level (L1–L5) decides what it's even allowed to ask for, and the
-    model cannot raise its own level
-[/LIST]
+Reason is simple. An LLM with filesystem access to my SD card is not something
+I want to install.
 
-I built it this way because the alternative — an LLM with filesystem access on
-your SD card — isn't something I'd install on my own console.
+Chat
 
-[B]Chat[/B]
+Any OpenAI-compatible endpoint. DeepSeek, Zhipu, Kimi, Qwen, Doubao, whatever.
+Streaming, so you see text as it comes instead of staring at a blank screen.
+Each task keeps its own history.
 
-Any OpenAI-compatible endpoint (DeepSeek, Zhipu, Kimi, Qwen, Doubao, ...).
-Streaming, so text appears as it arrives instead of after a 20-second silence.
-Each task keeps its own conversation history, so a few threads can run without
-bleeding into each other.
+Voice
 
-[B]Voice[/B]
+Hold ZL, talk, let go. It transcribes into the input box.
 
-Hold ZL, speak, release. It transcribes and drops the text into the input box.
+What you need
 
-[Screenshots]
+New 3DS / New 3DS XL / New 2DS XL. Luma 13+.
 
-[B]Requirements[/B]
+Old 3DS is out. No ZL/ZR, and the renderer is software, so 134MHz is going to be
+painful.
 
-New 3DS / New 3DS XL / New 2DS XL. Luma3DS 13 or newer.
+You need your own API key. Chat doesn't work without one. Pick a provider, pay
+them, paste the key. There's no key bundled in the app and there won't be,
+someone always ruins a shared key.
 
-The original 3DS is out for two reasons: no ZL/ZR (voice and several shortcuts
-are bound to them), and the renderer is pure software — 134 MHz vs 268 MHz is a
-visible difference.
+Install: grab the .cia and use FBI, or drop the .3dsx in /3ds/ and open it from
+the Homebrew Launcher. Everything lives in /3ds/aiconsole/.
 
-[B]You will need your own API key[/B]
+Uninstall: delete that folder and the title. It doesn't write anywhere else
+unless you approve an action, and it doesn't touch saves or installed titles.
 
-Chat does not work out of the box. You need a key from a provider and you pay
-that provider directly. There is no bundled key and there never will be — a
-shared key inside a homebrew app gets abused and then dies.
+If you test it, I'd like to know:
 
-[B]Install[/B]
+- which provider and model, and if streaming looked right
+- frame rate on real hardware, I only have emulator numbers
+- voice, especially if English isn't your first language or the room is noisy
+- on the confirmation screen, did the path match what you expected
+- crashes, and what was on screen
 
-.cia from Releases via FBI, or drop the .3dsx in /3ds/ and launch it from the
-Homebrew Launcher. Settings, history and keys live in /3ds/aiconsole/.
+If something looks wrong but doesn't crash, still tell me. That kind of thing is
+impossible to find alone.
 
-[B]Uninstall[/B]
+Not done yet:
 
-Delete /3ds/aiconsole/ and the title. Nothing is written outside that folder
-unless you approve an action on the confirmation screen, and the app never
-touches your saves or installed titles.
+- software rendering, UI is not smooth
+- HTML viewer only does a subset, no JS/CSS
+- config format might change
+- English UI is complete but a few corners are still Chinese
+- stereoscopic 3D and the plugin backends
+- no offline mode. there's an on-device model in progress but it's not in this
+  build, so chat needs network right now
 
-[B]What I need from testers[/B]
-
-[LIST]
-[*][B]Provider and model[/B] you tried, and whether streaming looked right
-[*][B]Frame rate on real hardware[/B] — I only have emulator numbers so far
-[*][B]Voice recognition[/B] with your accent, and in a noisy room
-[*][B]The confirmation screen[/B] — did the path it showed match what you expected
-[*][B]Crashes[/B] — what was on screen last
-[/LIST]
-
-Silent wrongness is the hardest thing to find alone, so if something looks off
-but doesn't crash, still tell me.
-
-[B]Known limitations[/B]
-
-[LIST]
-[*]software rendering; the UI isn't smooth yet
-[*]the HTML viewer handles a subset only (no JS/CSS)
-[*]config format may change between betas
-[*]the English UI is complete, but a few corners are still Chinese-only
-[*]stereoscopic 3D and the plugin backends are not done
-[*][B]no offline mode yet[/B] — an on-device model for game guides is in progress
-    but not in this build. Chat needs a network right now.
-[/LIST]
-
-MIT. Source and builds: https://github.com/mgeuddlyii/3ds-ai-agent-tool
+MIT. https://github.com/mgeuddlyii/3ds-ai-agent-tool
 ```
 
 ---
@@ -136,52 +116,53 @@ MIT. Source and builds: https://github.com/mgeuddlyii/3ds-ai-agent-tool
 **标题：**
 
 ```
-[Homebrew release] An AI agent on New 3DS that can request actions but can't execute them (beta, testers wanted)
+[Homebrew release] AI agent on New 3DS - it can ask to do things, but it can't do them (beta, testers wanted)
 ```
 
 **正文：**
 
 ```
-New 3DS / XL / 2DS XL only. No ZL/ZR on the old models, and the renderer is pure
-software — 134 MHz vs 268 MHz is a visible difference.
+New 3DS / XL / 2DS XL only. Old models have no ZL/ZR and the renderer is
+software, 134MHz is rough.
 
-What it is: a homebrew app that runs an AI agent on the console itself. Not a
-remote control for something on your PC — the HTTP client, streaming parser,
-tool-calling loop and renderer are all in the app, plain C.
+What it is: an AI agent that runs on the console. Not a remote for something on
+your PC. TLS, SSE streaming, the tool call parser, the renderer, all in the app.
+Plain C.
 
-The design decision I care about: the model can request actions, but it can't
-execute them. It can ask to write a file, list a folder, change a setting, fetch
-a URL. Every request lands on a confirmation screen showing the real resolved
-path, and it waits for A.
+The bit I care about is the action system.
 
-Under that: actions come from a compile-time whitelist, the model never supplies
-a path (the app resolves it), and a security level L1–L5 decides what it's even
-allowed to ask for. The model can't raise its own level.
+The model can ask to write a file, list a folder, change a setting, fetch a URL.
+It can't do any of it alone. Every request stops on a confirmation screen with
+the real path on it, and waits for A.
 
-The alternative — an LLM with filesystem access on your SD card — isn't
-something I'd install on my own console.
+Actions come from a compile-time whitelist. The model never supplies a path, the
+app resolves it. There's a security level (L1-L5) for what it's allowed to ask
+for, and it can't raise its own level.
 
-Chat is any OpenAI-compatible endpoint, streaming. Each task keeps its own
-conversation history. Voice is hold ZL, speak, release.
+An LLM with filesystem access to my SD card is not something I want installed.
 
-Heads up before you download: you need your own API key (DeepSeek / Zhipu /
-Kimi / Qwen / Doubao or any compatible endpoint) and you pay that provider. No
-bundled key, ever.
+Chat is any OpenAI-compatible endpoint, streaming. Each task has its own
+history. Voice is hold ZL, talk, let go.
 
-It's an early beta. What I'd like to hear about:
+Before you download: you need your own API key. DeepSeek, Zhipu, Kimi, Qwen,
+Doubao, whatever. You pay them, not me. No key is bundled and there won't be
+one.
 
-- frame rate on real hardware (I only have emulator numbers)
-- voice recognition with non-Chinese accents
-- which provider and model you used, and whether streaming looked right
-- whether the path on the confirmation screen matched what you expected
+Early beta. Things I'd like to hear:
+
+- frame rate on real hardware, I only have emulator numbers
+- voice, especially non-Chinese accents or a noisy room
+- which provider and model, and if streaming looked right
+- on the confirmation screen, did the path match what you expected
 - crashes, and what was on screen
 
-Known rough edges: software rendering isn't smooth, the HTML viewer is a subset,
-the config format may change, a few UI corners are still Chinese-only, the
-stereoscopic 3D and plugin backends aren't done, and there's no offline mode yet
-(an on-device model is in progress, not in this build).
+If something looks off but doesn't crash, still tell me.
 
-Uninstall is just deleting /3ds/aiconsole/ and the title.
+Rough edges: UI isn't smooth, HTML viewer is a subset, config format may change,
+some UI corners are still Chinese only, 3D and plugin backends aren't done, no
+offline mode yet (on-device model is in progress, not in this build).
+
+Uninstall: delete /3ds/aiconsole/ and the title.
 
 MIT, source and builds: https://github.com/mgeuddlyii/3ds-ai-agent-tool
 ```
@@ -193,10 +174,8 @@ MIT, source and builds: https://github.com/mgeuddlyii/3ds-ai-agent-tool
 **GBAtemp：**
 1. 登录 https://gbatemp.net/login/
 2. 打开 https://gbatemp.net/forums/nintendo-3ds.199/post-thread
-3. 前缀选 `Homebrew app`
-4. 标题、正文照上面粘（BB code，别转 markdown）
-5. 截图插在 `[Screenshots]` 那行
-6. 记下帖子链接，以后每次发版回一帖顶上来
+3. 编辑器点 `[ ]` 切到 BB code 模式，再粘正文
+4. 截图等英文图做好再加
 
 **Reddit：** 本机网络打不开 reddit.com，要发得先解决访问。
 
@@ -205,28 +184,25 @@ MIT, source and builds: https://github.com/mgeuddlyii/3ds-ai-agent-tool
 ## D. 评论区必答题
 
 **Q: Can it play games / download ROMs?**
-> No. It has no ROM handling and no emulator. It's a chat client plus an action
-> system that needs your approval for everything.
+> No. No ROM handling, no emulator. It's a chat client plus an action system
+> that needs your approval for everything.
 
 **Q: Does it work offline?**
-> Not yet. An on-device model for game guides is in progress, but it isn't in
-> this build. Right now chat needs a network and a key.
+> Not yet. On-device model is in progress, not in this build. Chat needs network
+> and a key right now.
 
 **Q: Why does it need an API key? Can't the AI run on the console?**
-> A conversational model doesn't fit in 256 MB. What runs on the console is the
-> whole client — TLS, streaming, tool-call parsing, rendering. The model itself
-> is hosted. An on-device model is planned for a later version, for a narrower
-> job.
+> A conversational model doesn't fit in 256MB. What runs on the console is the
+> client. The model itself is hosted. An on-device model is planned later, for a
+> narrower job.
 
 **Q: Isn't this just ChatGPT in a browser?**
-> A 3DS browser can't hold a session, can't stream, and can't do tool calls. The
-> entire client is in the app.
+> A 3DS browser can't hold a session, can't stream, can't do tool calls. The
+> whole client is in the app.
 
 **Q: Is this safe?**
-> The model can request actions but can't execute them. Every one lands on a
-> confirmation screen with the real resolved path. The whitelist is compile-time
-> and the model never supplies a path.
+> It can ask, it can't execute. Everything stops on a confirmation screen with
+> the real path. Whitelist is compile-time, paths never come from the model.
 
 **Q: Old 3DS support?**
-> Not planned. No ZL/ZR, and 134 MHz with a software renderer isn't a good
-> experience.
+> Not planned. No ZL/ZR, and 134MHz with a software renderer isn't fun.
