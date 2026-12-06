@@ -2,8 +2,8 @@
 
 **Language:** **English** · [简体中文](README.zh-CN.md)
 
-An AI assistant that actually runs on a **New Nintendo 3DS** — chat, offline game
-guides, and voice input, all on the console itself.
+An AI assistant that actually runs on a **New Nintendo 3DS** — chat, voice input,
+and an action system where the model can ask but never act on its own.
 
 No custom firmware hacks, no self-hosted server. It's a single homebrew binary that
 talks straight to the API providers. Chinese/English UI, dual-screen layout,
@@ -49,14 +49,11 @@ fully playable with buttons — touch only where it makes sense.
 > | ✅ **Supported** | **New 3DS** / **New 3DS XL** / **New 2DS XL** |
 > | ❌ **Not supported** | Original 3DS / 3DS XL / 2DS |
 >
-> **Why New-series only** — three hard reasons, not a policy choice:
+> **Why New-series only** — two hard reasons, not a policy choice:
 >
-> 1. **RAM** — the original 3DS has 128 MB; New-series has 256 MB. The embedded
->    offline guide model takes a large chunk, and there simply isn't room left.
-> 2. **Buttons** — the original 3DS **has no `ZL` / `ZR`**. Voice input is
->    "hold `ZL` to talk", and the offline guide is entered with `ZL` too.
->    On older hardware those two features have no entry point at all.
-> 3. **CPU** — 134 MHz dual-core vs 268 MHz. This renderer is pure software,
+> 1. **Buttons** — the original 3DS **has no `ZL` / `ZR`**. Voice input is
+>    "hold `ZL` to talk", so on older hardware it has no entry point at all.
+> 2. **CPU** — 134 MHz dual-core vs 268 MHz. This renderer is pure software,
 >    so it's CPU-bound; on the older chip it would crawl.
 >
 > Firmware: **Luma3DS 13+** (needed to run homebrew).
@@ -74,12 +71,11 @@ fully playable with buttons — touch only where it makes sense.
 | Feature | Details |
 |---|---|
 | **Chat** | Direct to DeepSeek / Zhipu / Volcengine Ark / Kimi / Qwen / Doubao / any custom endpoint. Streaming output. |
-| **Offline guides** | 211 games, a 1.18M-parameter micro-model + BM25 retrieval embedded in the binary. **Works with no network, no API key, zero balance.** |
 | **Voice input** | Hold `ZL`, speak, release — it transcribes and drops the text into the input box. |
 | **API key vault** | Up to 8 keys in an encrypted store, switchable from the UI. Also imports from `key.txt`. |
 | **Multiple profiles** | Each profile pins its own provider + model. Switching profile = switching model. |
 | **AI actions** | The model can request actions (install a file, change a setting…). **Every single one requires you to press A.** |
-| **Built-in viewer** | Renders an HTML subset (no JS/CSS) for guides and docs. |
+| **Built-in viewer** | Renders an HTML subset (no JS/CSS) for documents. |
 | **Pull files from PC** | Built-in FTP client with segmented progress. |
 | **Plugin manager** | Lists `.3gx` files under `luma/plugins/`, can enable/disable them. |
 
@@ -111,8 +107,8 @@ Thirty seconds of honesty saves you a download.
 
 - **You want a ChatGPT experience** — a 400×240 screen and a D-pad are fine for
   short exchanges, not long conversations
-- **You refuse to set up an API key** — there's an offline demo to poke at,
-  but the actual chat needs a key
+- **You refuse to set up an API key** — chat needs a key; there is only a
+  scripted demo to look at, not a working assistant
 - **You expect smooth animation** — this is software rendering and the frame rate
   is still being worked on (6.8 → 15.7 fps in the emulator; real hardware to be measured)
 - **You want to read long articles** — the viewer only handles an HTML subset,
@@ -232,8 +228,9 @@ Then `Home → More → Add API → Import from file`.
 
 **③ Don't configure anything**
 
-With no key it falls back to **offline demo** mode: replies come from a built-in
-script, no network involved. Good for seeing what the UI does.
+With no key it falls back to **demo** mode: replies come from a built-in script,
+no network involved. It's a UI tour, not a model — don't mistake it for the
+assistant.
 
 <p align="center">
   <img src="docs/screenshots/api.png" alt="Credential entry" width="720"><br>
@@ -270,7 +267,6 @@ some networks) → the built-in SiliconFlow key (works with zero setup, stopgap 
 | `L` | Settings |
 | `X` | API keys |
 | `R` | Software update |
-| `ZL` | Offline guides |
 | Gear icon, top right (touch) | Settings |
 
 ### Chat
@@ -365,7 +361,7 @@ app/
     test/             Test probes (bootlog / autorun / perfprobe)
   data/               Font, model weights, CA bundle (embedded at compile time)
 shared/               Logic that doesn't touch the UI
-  nnet/               Embedded micro-model + knowledge base (offline guides)
+  nnet/               Embedded micro-model + knowledge base (work in progress, not wired up)
   chatapi.c           HTTP / streaming SSE / request assembly
   config.c            JSON config load/save
   keystore.c          Multi-key vault (encrypted at rest)
@@ -397,9 +393,9 @@ docs/                 Design docs and screenshots
 every user brings their own key; the benefit is no middleman, no operating cost,
 and no privacy exposure.
 
-**Offline guides use a micro-model, not an API call.** 1.18M parameters running
-on the ARM11, paired with BM25 retrieval, with 211 games' worth of guide content
-stored on the SD card. Works offline, with no key, with zero balance.
+**Everything runs in the app, not on a server.** TLS, SSE streaming, tool-call
+parsing, the software rasteriser and the IME all run on the console. Nothing to
+self-host, no middleman, no operating cost.
 
 **The AI must pass four gates before it can act.** The model can only emit
 structured data (never code, never paths), action names go through a compile-time
@@ -506,5 +502,5 @@ lost saves, account issues — that's on you. Back up your SD card first.
 
 "Design" means deciding what to build, what it should look like, and which
 trade-offs are acceptable. "Implementation" means the architecture, the rendering
-layer, every screen, the built-in IME and offline retrieval, plus each round of
+layer, every screen, the built-in IME, plus each round of
 automated testing. Both live in this repo — file issues right here.
