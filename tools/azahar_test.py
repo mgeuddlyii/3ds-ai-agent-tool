@@ -154,21 +154,22 @@ wait 3
 shot 1_home_more_focus
 key A
 wait 8
-# MORE 列表共 6 项，初始焦点在第 0 项「翻译」，「插件」是第 5 项（index 5，
-# 最后一项）。⚠️ DOWN 次数必须与 kItems 长度同步：插件项是后来加的
-# （2026-10 用户要求插件独立成页），旧脚本按 5 项列表发 DOWN×4，
-# 焦点落在「从电脑取文件」上，A 进的是 XFER 屏 —— 插件页从未被进入，
-# 表现是 notes 里没有 plugins: scanned。改 kItems 必须同步这里。
-key DOWN
-wait 3
-key DOWN
-wait 3
-key DOWN
-wait 3
-key DOWN
-wait 3
-key DOWN
-wait 3
+# ★ 用 **UP 一次**把焦点送到最后一项，而不是数 DOWN 次数。
+#
+#   历史：这里原本是 DOWN×N，N 必须等于 kItems 的长度减一。这个数错过两次
+#   —— 最早按 5 项发 DOWN×4，焦点落在「从电脑取文件」，A 进的是 XFER 屏，
+#   插件页从未被进入；2026-12 菜单长到 7 项，DOWN×5 又落在同一格，
+#   第 3 趟直接红（判据是 notes 里要有 "plugins: scanned"）。
+#
+#   sc_more.c 里 UP 的处理是 `g_sel = (g_sel > 0) ? g_sel - 1 : MORE_N - 1`
+#   —— 在 0 号项按 UP 会**回绕到最后一项**。所以只要「插件」还是 kItems
+#   的最后一项，一次 UP 就到，插多少项都不影响。
+#
+#   ⚠️ 这个写法把"插件必须是最后一项"变成了本趟的隐含前提。它一旦不是，
+#      A 会进到别的屏，notes 里照样没有 plugins: scanned —— **本趟会红**，
+#      这正是我们要的：改 kItems 顺序的人会立刻看到，而不是静默验错屏。
+key UP
+wait 4
 shot 2_more_plugins
 key A
 wait 8
