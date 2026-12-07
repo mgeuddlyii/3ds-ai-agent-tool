@@ -359,7 +359,7 @@
   "S0358": "3DS AI Agent Tool",
   "S0359": "NAND not backed up yet? Press Y to hide this reminder",
   "S0360": "Font: %d glyphs — %dx%d — baseline %d",
-  "S0361": "[L/R]Pick [A]Open [L]Settings [X]Key [R]Update [ZL]Guide",
+  "S0361": "[←→]Pick [A]Open [X]Key [ZL]Guide",
   "S0362": "Home",
   "S0363": "Setup complete. Start chatting.",
   "S0364": "No AI set up yet — pick a provider in Providers.",
@@ -1012,5 +1012,15 @@
   "S1011": "AI service",
   "S1012": "ASR failed · no response",
   "S1013": "Still transcribing · please wait",
-  "S1014": "Stopped · %d bytes kept"
+  "S1014": "Stopped · %d bytes kept",
+  "S1015": "Device clock %04d-%02d-%02d %02d:%02d",
+  "S1016": "System firmware %d.%d.%d",
+  "S1017": "Battery %d/5",
+  "S1018": "Battery %d/5 (charging)",
+  "S1019": "SD free %d MB",
+  "S1020": "Failed, HTTP %d — press X to resend",
+  "S1021": "You can still try the offline demo.",
+  "S1022": "Ready — start a chat",
+  "S1023": "Not configured — pick a provider and a key",
+  "S1024": "The gear at top right opens settings"
 }

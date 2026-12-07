@@ -469,17 +469,35 @@ void w_panel(const Rect *r, RColor fill, RColor border)
     r_frame_rect(r, border, 1);
 }
 
+float w_kv_w(float x, float y, float kw, float w,
+             const char *key, const char *val,
+             RColor kc, RColor vc, int line_h)
+{
+    int   lh = line_h > 0 ? line_h : TEXT_LINE_H;
+    float vw = w - kw;                  /* 值列可用宽 */
+
+    /* 容器比 key 列还窄时别把 vw 算成负数 —— 负数宽会传给 r_text，
+     * 那里的裁剪是按 (x, x+w) 取的，w<0 就成了空矩形，字直接消失，
+     * 表现是"这一行只剩 key"，很难看出是宽度算错。 */
+    if (vw < 8.0f)
+        vw = 8.0f;
+
+    note_overflow(key, kw - 6);
+    note_overflow(val, vw);
+    r_text(&(Rect){ x, y, kw - 6, (float)lh, 0 }, key, kc);
+    r_text(&(Rect){ x + kw, y, vw, (float)lh, 0 }, val, vc);
+
+    return y + (float)lh;
+}
+
 float w_kv(float x, float y, float kw, const char *key, const char *val,
            RColor kc, RColor vc, int line_h)
 {
-    int lh = line_h > 0 ? line_h : TEXT_LINE_H;
-
-    note_overflow(key, kw - 6);
-    note_overflow(val, (float)(R_TOP_W - x - kw - W_TOP_MARGIN));
-    r_text(&(Rect){ x, y, kw - 6, (float)lh, 0 }, key, kc);
-    r_text(&(Rect){ x + kw, y, R_TOP_W - x - kw - W_TOP_MARGIN, (float)lh, 0 }, val, vc);
-
-    return y + (float)lh;
+    /* 老行为**逐像素**保留：值列画到 R_TOP_W - W_TOP_MARGIN 为止。
+     * 直接改成转发是刻意的 —— 另外那些调用点（确认屏、Key 屏、引导屏）
+     * 的版面是照着这个宽度调出来的，动一下就全得重新截图验。 */
+    return w_kv_w(x, y, kw, (float)(R_TOP_W - x - W_TOP_MARGIN),
+                  key, val, kc, vc, line_h);
 }
 
 /* --------------------------------------------------------------------------

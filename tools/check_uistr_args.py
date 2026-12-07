@@ -39,7 +39,18 @@ SOURCES = (glob.glob(os.path.join(ROOT, "app", "source", "**", "*.c"),
            + glob.glob(os.path.join(ROOT, "shared", "*.c")))
 
 # 变参的界面函数：第一个实参是 char* 格式串
-FUNCS = ("app_status_set", "app_note")
+#
+# ★ APP 也要在这里：sysinfo.c 把"往固定缓冲追加一行"包成了 APP(...) 宏
+#   （为了在 snprintf 之前夹住累计长度，见那里的注释）。宏展开后仍是
+#   snprintf，但对**静态判据**来说它就是一个新名字 —— 不列进来，
+#   那几处调用就从"被检查"变成了"没人看"，而少给一个实参在真机上
+#   是直接读栈上垃圾。
+FUNCS = ("app_status_set", "app_note", "APP")
+
+# snprintf 家族：格式串是**第 3 个**实参（前两个是缓冲与长度）。
+# 这条是补的：早先只查"第一个实参是格式串"的那两个函数，
+# 于是 sysinfo.c 里一长串 snprintf(buf, cap, S(Sxxxx), ...) 从来没被看过。
+PRINTF_FUNCS = ("snprintf", "vsnprintf")
 
 
 def strip_comments(src):
@@ -127,10 +138,49 @@ def count_args(rest):
     return n
 
 
+def split_args(call):
+    """按**顶层**逗号切开实参列表。字符串里的逗号、括号里的逗号都不算。
+
+    和 count_args 的区别：那个只要个数，这个要每一段。
+    snprintf 家族得数"第 3 个是不是 S(...)"，光有总数不够。"""
+    out = []
+    cur = []
+    depth = 0
+    instr = esc = False
+    for ch in call:
+        if esc:
+            cur.append(ch)
+            esc = False
+            continue
+        if ch == "\\" and instr:
+            cur.append(ch)
+            esc = True
+            continue
+        if ch == '"':
+            instr = not instr
+            cur.append(ch)
+            continue
+        if instr:
+            cur.append(ch)
+            continue
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
 def find_calls(src, func):
     """返回 [(offset, 实参文本)]。按括号配对切，不做语法分析。"""
     out = []
-    for m in re.finditer(re.escape(func) + r"\s*\(", src):
+    pat = r"(?<![A-Za-z0-9_])" + re.escape(func) + r"\s*\("
+    for m in re.finditer(pat, src):
         i = m.end()
         depth = 1
         while i < len(src) and depth:
@@ -160,6 +210,24 @@ def scan(text, formats):
             if got < need:          # 只报"少给"，多给无害
                 bad.append((src[:off].count("\n") + 1, func, m.group(1),
                             need, got, fmt[:46]))
+
+    # snprintf(buf, cap, S(Sxxxx), ...) —— 格式串在第 3 位
+    for func in PRINTF_FUNCS:
+        for off, call in find_calls(src, func):
+            args = split_args(call)
+            if len(args) < 3:
+                continue
+            m = re.match(r"\s*S\((S\d+)\)\s*$", args[2])
+            if not m:
+                continue
+            fmt = formats.get(m.group(1))
+            if fmt is None:
+                continue
+            need = convs(fmt)
+            got = len(args) - 3
+            if got < need:
+                bad.append((src[:off].count("\n") + 1, func, m.group(1),
+                            need, got, fmt[:46]))
     return bad
 
 
@@ -171,20 +239,26 @@ static void f(void)
     app_note(S(S0002), x);                        /* 1/1 → 不报 */
     app_note(S(S0002));                           /* 0/1 → 应报 */
     app_note(S(S0003), x);                        /* 0/1，多给 → 不报 */
+    APP(S(S0004), n);                             /* 1/1 → 不报 */
+    APP(S(S0004));                                /* 0/1 → 应报 */
+    snprintf(buf, sizeof buf, S(S0005), a, b);    /* 2/2 → 不报 */
+    snprintf(buf, sizeof buf, S(S0005), a);       /* 1/2 → 应报 */
+    mysnprintf(buf, sizeof buf, S(S0005));        /* 名字不匹配 → 不报 */
     /* app_status_set(S(S0001));  ← 注释里的不算 */
 }
 '''
 
 
 def selftest():
-    fmts = {"S0001": "「%s」→ %s / %s", "S0002": "%d 个", "S0003": "固定文案"}
+    fmts = {"S0001": "「%s」→ %s / %s", "S0002": "%d 个", "S0003": "固定文案",
+            "S0004": "%d 字节", "S0005": "%s 和 %s"}
     bad = scan(SELFTEST, fmts)
     got = sorted((b[2], b[3], b[4]) for b in bad)
-    want = [("S0001", 3, 0), ("S0002", 1, 0)]
+    want = [("S0001", 3, 0), ("S0002", 1, 0), ("S0004", 1, 0), ("S0005", 2, 1)]
     if got != want:
         print("SELFTEST FAIL：期望 %s，实际 %s" % (want, got))
         return 1
-    print("SELFTEST OK：少给参数报出来、多给与注释不误报")
+    print("SELFTEST OK：少给参数报出来；多给、注释、名字相近的不误报")
     return 0
 
 

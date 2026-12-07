@@ -81,6 +81,30 @@ static void store_result(const char *s)
 {
     app_act_result_store(s);
     g_result_stored = true;
+
+    /* ★ 2026-12-06：留一个**截断**的副本进日志。
+     *
+     *   这份字符串就是下一轮 system 消息里那句"上一轮动作的结果"——
+     *   它错了（字段少了、值是编的、换行拼坏了），界面上完全看不出来，
+     *   只能看到模型回答得莫名其妙。而它最长 1KB，整条写进日志会把
+     *   30KB 的环形缓冲冲掉一半，所以只留头 120 字节：
+     *   够看清"回灌的到底是哪一段"，不够也无所谓 —— 完整内容在界面上。
+     *
+     *   换行压成空格，保证一条日志一行（boot.log 的解析是按行来的）。 */
+    {
+        char head[128];
+        size_t n = strlen(s);
+
+        if (n > sizeof head - 1)
+            n = sizeof head - 1;
+        memcpy(head, s, n);
+        head[n] = '\0';
+        for (size_t i = 0; i < n; ++i) {
+            if (head[i] == '\n' || head[i] == '\r' || head[i] == '\t')
+                head[i] = ' ';
+        }
+        app_note("act result(%d B): %s", (int)strlen(s), head);
+    }
 }
 
 /* 只有白名单里的动作才谈得上"允许"。

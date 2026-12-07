@@ -558,24 +558,17 @@ static const char *kind_badge(MsgKind k)
     }
 }
 
-/* 一条消息的"头行"：`[我] 14:03 正文`。
+/* 一条消息的"头行"：`[我] 正文`。
  *
  * 数行走的也是它（msg_layout 里先 probe 一遍再画一遍），
- * 所以时间戳不可能"画出来但没算进高度"——那正是最后一行被切一半的来源。
- * ts == 0（老文件没写时间）时不占位，不显示 00:00 —— 那是编造。 */
+ * 所以头行改短不会让高度算错——两边走的是同一个函数。
+ *
+ * 时间戳不再画在这里。人看自己的对话不需要每条都标几点几分，
+ * 而且 `[我] 14:03 正文` 这种开头会被误读成"回复带着时间"。
+ * ts 仍然存在 g_msgs 里，聊天记录文件照旧带时间。 */
 static void msg_head(int i, char *out, size_t cap)
 {
-    unsigned ts = g_msgs[i].ts;
-
-    if (ts) {
-        unsigned d = ts % 86400u;      /* 3DS 的 RTC 给的就是本地时间 */
-
-        snprintf(out, cap, "%s %02u:%02u %s", kind_badge(g_msgs[i].kind),
-                 d / 3600u, (d % 3600u) / 60u, g_msgs[i].text);
-    } else {
-        snprintf(out, cap, "%s %s", kind_badge(g_msgs[i].kind),
-                 g_msgs[i].text);
-    }
+    snprintf(out, cap, "%s %s", kind_badge(g_msgs[i].kind), g_msgs[i].text);
 }
 
 static RColor kind_color(MsgKind k)
@@ -1928,6 +1921,13 @@ static void do_real_send(void)
     /* 第几轮。多轮对话里每轮都会产生 stream_N_*.bmp，得能区分开。 */
     ++g_send_seq;
 
+    /* ★★ 2026-12-06：取消标志**必须在这里清**，不能留在流式分支里。
+     *   心跳（chat_live_tick）开头第一件事就是 `if (g_live_cancel) return false`，
+     *   而心跳现在两条路都挂（见 chatapi.c 的 open_and_send）。标志若残留，
+     *   上一轮按过 B，这一轮**请求刚发出去就被自己掐断** —— 报的还是
+     *   "用户取消"，从界面上完全看不出是残留造成的。 */
+    g_live_cancel = false;
+
     /* 黑匣子：HTTP 是阻塞的 —— 如果模拟器里请求挂死，
      * boot.log 停在 http begin、永远没有 done，就是铁证 */
     boot_mark("http", "begin provider=%s model=%s len=%d stream=%d",
@@ -1992,7 +1992,7 @@ static void do_real_send(void)
         g_live_count = 0;
         g_live_trace = 0;
         g_live_snap  = 0;
-        g_live_cancel = false;          /* 每一轮重新允许叫停 */
+        /* g_live_cancel 已在函数开头清过（见那里的注释：两条路共用） */
         g_live_tick  = svcGetSystemTick();
         if (g_live_slot >= 0 && g_live_slot < g_count) {
             /* 占位转正：内容马上要长进来，它从现在起是 AI 真的说过的话 */
@@ -2160,8 +2160,13 @@ static void do_real_send(void)
                  want_stream ? (stream_ok ? 1 : 2) : 0);
     } else {
         /* 状态行只有 384px，理由的全文放进对话流里（w_wrap 会折行）。
-         * 这里只报短句，别让版面护栏替我们收拾溢出。 */
-        app_status_set(S(S0129), res.http_code);
+         * 这里只报短句，别让版面护栏替我们收拾溢出。
+         *
+         * ★ 2026-12-06：这句现在**带着出路**（"按 X 重发"）。原来只说
+         *   "发送失败 HTTP 400 · 原因见上屏"，用户看懂了失败，却不知道
+         *   下一步能做什么 —— 而重打一段话在 3DS 上是要命的成本。
+         *   一句话能同时说清"怎么了"和"按哪儿"，就别只说明前半截。 */
+        app_status_set(S(S1020), res.http_code);
         app_note("chat: fail provider=%s http=%d %s", p->name,
                  res.http_code, res.error);
     }
@@ -3467,6 +3472,27 @@ static int last_mine(void)
     return -1;
 }
 
+/* 上一次发送是不是**失败了**（2026-12-06）。
+ *
+ * 判据是"我说的话后面紧跟的那条，是 AI 槽位但不进上下文" ——
+ * 失败提示正是这么写进去的（见 do_real_send 的 else 分支：原地覆盖占位槽
+ * + skip=true）。成功时 push_reply_chunks 会把同一个槽的 skip 清成 false，
+ * 动作结果是 MSG_ACTION，开场白是 MSG_SYS，都不会被误判。
+ *
+ * ★ 为什么**推导**而不是用一个"上次失败了"的全局标志：
+ *   标志位要在新发送/切项目/清空会话/截断历史时各清一次，漏一处就会在
+ *   很久以后按 X 时把一条陈年旧话又发一遍 —— 界面上完全看不出来，
+ *   只有账单能看出来。推导出来的状态没有"忘记清"这回事。
+ */
+static bool last_send_failed(void)
+{
+    int idx = last_mine();
+
+    if (idx < 0 || idx + 1 >= g_count)
+        return false;
+    return g_msgs[idx + 1].kind == MSG_AI && g_msgs[idx + 1].skip;
+}
+
 /* 从 idx 起（含）整段截掉，并把磁盘上的记录改写成同样的内容。
  *
  * 为什么必须连磁盘一起改：截掉的若是"失败的那轮"，磁盘上还留着那两行，
@@ -4004,6 +4030,37 @@ static void chat_handle(u32 down, u32 held)
      *   在键盘格按 X 什么也不发生，紧接着的 A 反而被面板当成"发送"。
      *   它做的是"对着整段对话"的事，跟当前在哪个格无关，所以提到这里。 */
     if (down & KEY_X) {
+        /* ★★ 2026-12-06：上一条发送**失败了**，X 就直接重发，不弹菜单。
+         *
+         *   用户的原话：「还要给用户一个重新发送的机会。比如他编辑了
+         *   一长段话，你可以按一个按键重新发送；如果发送失败、报错。」
+         *   3DS 上重打一段话的代价远高于电脑 —— 失败一次丢掉整段，
+         *   是这个软件最劝退的瞬间之一。
+         *
+         *   为什么不新增一个键：面键/肩键/十字键已经全满了（A 发送、
+         *   B 退屏、Y 拼音、X 菜单、L/R 滑轨、SELECT 短语、ZL 语音、
+         *   ZR 全局截图）。而 X 本来就是"更多"——它的第一项正是「重发」，
+         *   在失败态把这一步直接省掉，语义不冲突：**能重发的时候，
+         *   用户想要的就是重发**。
+         *
+         *   ★ 重发走的是 resend()：它会把失败的那条我说话和它下面的错误
+         *     气泡一起截掉再重发，所以历史里不会留下"两条一样的问句"，
+         *     也不会留下一条已经作废的错误记录。 */
+        /* ⚠️ 三个前置条件，缺一个都会误重发 —— 重发要花钱，还会覆盖输入：
+         *   · `!g_input[0]`：输入框里有字说明他已经在打**新**的话了，
+         *     这时候重发会把那段字冲掉（resend 会改写 g_input）。
+         *   · `!dockui_ime_active()`：拼音键盘开着同理，而且它的缓冲
+         *     和 g_input 是同一块。
+         *   · `!g_ctx_open`：上下文用量弹窗是模态的，但它的按键处理
+         *     （见本函数末尾）排在**这里之后**，不加这一条就会被绕过。
+         *   三个都不满足时才落回"开菜单"那条老路。 */
+        if (last_send_failed() && !g_input[0] && !dockui_ime_active()
+            && !g_ctx_open) {
+            app_note("chat: X -> resend (last send failed)");
+            resend(false);
+            return;
+        }
+
         /* ★ 为什么是 X 而不是 START（2026-12-04 实测踩到）：
          *   main.c 把 **START 当全局退出键**（`if (down & KEY_START) break;`），
          *   在对话屏按它不会"没反应"，而是**直接退出整个程序**。
@@ -4459,6 +4516,16 @@ static void chat_handle(u32 down, u32 held)
         return;
     }
     if (down & KEY_A) {
+        /* ★ 2026-12-06：发送失败之后输入框是**空的**（原文随那次发送一起
+         *   清掉了）。这时候用户最自然的动作就是"再按一次发送" ——
+         *   原来那样会回一句"说点什么吧"，等于把责任推回给他。
+         *   输入框空着 + 上一条失败 = 他要的就是重发。
+         *   （输入框里**有**字时不走这条：那可能是他刚打的新话。） */
+        if (!g_input[0] && last_send_failed()) {
+            app_note("chat: A -> resend (empty input, last send failed)");
+            resend(false);
+            return;
+        }
         do_send();
         return;
     }

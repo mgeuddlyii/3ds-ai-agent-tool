@@ -211,11 +211,10 @@ static void render_kv_rows(float x, float y, float w)
     const AppConfig *c = app_cfg();
     char v[96];
 
-    y = y;  /* 版面常数集中在下方，避免每行重算 */
 
     /* 首次启动 */
     snprintf(v, sizeof v, S(S0342), c->launches);
-    y = w_kv(x, y, 78, S(S0343), v, w_c(C_SLOT_MUTED), w_c(C_SLOT_OK), TEXT_LINE_H);
+    y = w_kv_w(x, y, 78, w, S(S0343), v, w_c(C_SLOT_MUTED), w_c(C_SLOT_OK), TEXT_LINE_H);
 
     /* NAND 备份 */
     if (c->nand_backup.confirmed)
@@ -224,37 +223,84 @@ static void render_kv_rows(float x, float y, float w)
         snprintf(v, sizeof v, "%s", S(S0345));
     else
         snprintf(v, sizeof v, "%s", S(S0346));
-    y = w_kv(x, y, 78, S(S0347), v, w_c(C_SLOT_MUTED),
-             c->nand_backup.confirmed ? w_c(C_SLOT_OK) : w_c(C_SLOT_WARN_DK), TEXT_LINE_H);
+    y = w_kv_w(x, y, 78, w, S(S0347), v, w_c(C_SLOT_MUTED),
+                c->nand_backup.confirmed ? w_c(C_SLOT_OK) : w_c(C_SLOT_WARN_DK), TEXT_LINE_H);
 
     /* AI 服务 */
     snprintf(v, sizeof v, S(S0348), c->ai.provider, c->ai.model,
              c->ai.stream ? S(S0349) : S(S0350));
-    y = w_kv(x, y, 78, S(S0351), v, w_c(C_SLOT_MUTED), w_c(C_SLOT_FG), TEXT_LINE_H);
+    y = w_kv_w(x, y, 78, w, S(S0351), v, w_c(C_SLOT_MUTED), w_c(C_SLOT_FG), TEXT_LINE_H);
 
     /* API Key —— 这一行直接来自卡上的文件，不是配置里的布尔 */
     if (g_has_key) {
         char masked[40];
         credfile_mask(g_cred.key, masked, sizeof masked);
         snprintf(v, sizeof v, S(S0352), masked);
-        y = w_kv(x, y, 78, "API Key", v, w_c(C_SLOT_MUTED), w_c(C_SLOT_OK), TEXT_LINE_H);
+        y = w_kv_w(x, y, 78, w, "API Key", v, w_c(C_SLOT_MUTED), w_c(C_SLOT_OK), TEXT_LINE_H);
     } else {
         snprintf(v, sizeof v, "%s", S(S0353));
-        y = w_kv(x, y, 78, "API Key", v, w_c(C_SLOT_MUTED), w_c(C_SLOT_WARN_DK), TEXT_LINE_H);
+        y = w_kv_w(x, y, 78, w, "API Key", v, w_c(C_SLOT_MUTED), w_c(C_SLOT_WARN_DK), TEXT_LINE_H);
     }
 
     /* 安全等级：强调"本会话" */
     snprintf(v, sizeof v, S(S0354), security_level_name(c->security.current_level));
-    y = w_kv(x, y, 78, S(S0215), v, w_c(C_SLOT_MUTED), w_c(C_SLOT_FG), TEXT_LINE_H);
+    y = w_kv_w(x, y, 78, w, S(S0215), v, w_c(C_SLOT_MUTED), w_c(C_SLOT_FG), TEXT_LINE_H);
 
     /* 界面。主题显示成中文名而不是 config 里的原始串（"dark"）——
      * 用户看到的是"黑夜"，跟设置屏里的说法对上。 */
     snprintf(v, sizeof v, S(S0355),
              w_theme_name(!strcmp(c->ui.theme, "dark") ? W_THEME_DARK : W_THEME_LIGHT),
              c->ui.font_size, (int)(c->ui.depth * 100.0f + 0.5f));
-    y = w_kv(x, y, 78, S(S0356), v, w_c(C_SLOT_MUTED), w_c(C_SLOT_FG), TEXT_LINE_H);
+    y = w_kv_w(x, y, 78, w, S(S0356), v, w_c(C_SLOT_MUTED), w_c(C_SLOT_FG), TEXT_LINE_H);
 
-    (void)w;
+}
+
+/* ---- 状态带：一句话说清"现在能不能开始"（2026-12-07 界面改版） ----
+ *
+ * 为什么单独做一条带子，而不是再往下面加一行 kv：
+ *   这一屏有 6 行信息，每行都是同样的字号、同样的颜色、同样一根分隔线，
+ *   眼睛扫过去没有落点 —— 分不清哪一行是**结论**、哪些是**明细**。
+ *   结论和明细必须在视觉上分开，所以给结论一条有底色、有左侧色条的带子，
+ *   明细进卡片。
+ *
+ * 为什么用左侧 4px 色条而不是整块底色：整条绿/整条橙太吵，而且两种状态
+ * 只剩"换个颜色"这一个差别。色条 + 同色文字既保留了提示，又不至于把
+ * 这一屏变成红绿灯。
+ *
+ * ⚠️ 这里的"就绪"判据必须与底屏卡片、页脚用的是**同一个** cred_any()：
+ *    三处说法不一致（上面说就绪、下面说还没配）是最伤信任的一种 bug。 */
+static float render_ready_ribbon(float x, float y, float w)
+{
+    const bool ok  = cred_any();
+    const Rect box = { x, y, w, 32.0f, 0 };
+    const Rect bar = { x, y, 4.0f, 32.0f, 0 };
+
+    w_panel(&box, w_c(C_SLOT_PANEL), w_c(C_SLOT_LINE));
+    r_rect(&bar, w_c(ok ? C_SLOT_OK : C_SLOT_WARN_DK));
+
+    /* 竖直居中：带子 32 高、行高 18 → 上边距 7 */
+    w_line(x + 14.0f, y + 7.0f, w - 22.0f,
+           ok ? S(S1022) : S(S1023),
+           w_c(ok ? C_SLOT_OK : C_SLOT_WARN_DK));
+    return 32.0f;
+}
+
+/* ---- 信息卡片：把明细圈成一块 ----
+ *
+ * 高度由行数**算出来**，不写死：以后加一行只改 HOME_KV_ROWS 与
+ * render_kv_rows，卡片自己会长高 —— 写死一个 120 的话，加行的人
+ * 只会看到文字压到卡片外面，而那看起来像"故意这么设计的"。
+ * 内边距：上 6 / 左 12。左边多给一点，是因为 w_kv 的 key 列自己还带
+ * 6px 右边距，两处相加才不会让 key 贴着卡边。 */
+#define HOME_KV_ROWS 6
+static float render_info_card(float x, float y, float w)
+{
+    const float h   = (float)HOME_KV_ROWS * (float)TEXT_LINE_H + 12.0f;
+    const Rect  box = { x, y, w, h, 0 };
+
+    w_panel(&box, w_c(C_SLOT_PANEL), w_c(C_SLOT_LINE));
+    render_kv_rows(x + 12.0f, y + 6.0f, w - 24.0f);
+    return h;
 }
 
 static void home_render_top(void)
@@ -269,30 +315,26 @@ static void home_render_top(void)
     snprintf(right, sizeof right, S(S0357), c->launches);
     w_top_header(S(S0358), right);
 
-    const bool banner = home_show_banner();
+    /* ★ 2026-12-07：NAND 未备份时，横幅**顶掉状态带**。
+     *
+     *   两条带子叠起来会把内容区挤爆（26+32+8+32+8+120 = 226 > 200），
+     *   而且它们说的是同一件事的两面 ——"先备份"比"可以开始了"更急。
+     *   这个取舍原来就有（横幅顶掉的是字库那行），只是对象换了。
+     *
+     * ★ 顺带删掉了那行 "字库 %d 字形 · %dx%d · 基线 %d"。
+     *   它是开发期的自查信息，出现在**主界面**上等于告诉用户
+     *   "这软件还没做完"。同样的信息在「实验室」屏（sc_lab.c）里还在，
+     *   要排查字库问题时去那儿看，不用占着首页最贵的一块地方。 */
+    if (home_show_banner())
+        y += w_banner(x, y, w, S(S0359)) + 6.0f;
+    else
+        y += render_ready_ribbon(x, y, w) + 8.0f;
 
-    if (banner) {
-        y += w_banner(x, y, w, S(S0359)) + 4.0f;
-    }
+    y += render_info_card(x, y, w);
 
-    w_hr(x, y, w, w_c(C_SLOT_LINE));
-    y += 8;
-
-    render_kv_rows(x, y, w);
-    y += 6 * (float)TEXT_LINE_H;
-
-    y += 4;
-    w_hr(x, y, w, w_c(C_SLOT_LINE));
-    y += 8;
-
-    /* 有横幅时不再画这一行：提醒的优先级高于开发信息，
-     * 而且两行一起放会越过内容区下边界（200px）。 */
-    if (!banner) {
-        char fl[80];
-        snprintf(fl, sizeof fl, S(S0360),
-                 font_glyph_count(), font_cell_w(), font_cell_h(), font_baseline());
-        w_line(x, y, w, fl, w_c(C_SLOT_MUTED));
-    }
+    /* 版面下限守卫：以后谁再往这一屏加东西，回归里的 layout_voverflow
+     * 会当场报出来，而不是等到某次翻截图才发现内容被页脚压住。 */
+    w_vbounds((int)y, W_TOP_CONTENT_B);
 
     w_top_footer(app_status(), S(S0361));
 }
@@ -305,30 +347,67 @@ static void home_render_bottom(void)
 
     w_bot_header(S(S0362));
 
-    /* ⚠️ 这段说明**必须压在 2 行以内**（含下面那句强调色的话）。
+    /* ---- 「下一步」卡片（2026-12-07 改版）----
      *
-     * 为什么：下面「配置路径」面板高 36，再往下就是两排按钮 ——
-     * 第二排的 y 是 114（HOME_BTN3_Y，被验收脚本的触摸点依赖，不能动）。
-     * 内容区从 30 开始，到 114 只有 84px：面板占 44（36+8），
-     * 只剩 40px 给文字，也就是**两行**。
+     * 原来这两句话是**裸的**：两行字浮在 320×240 的下屏上半部，下面
+     * 48px 空白，再下面才是按钮 —— 看起来像没画完。现在用一个卡片框住，
+     * 左侧加一条色条（就绪=绿、没配=主题色），底色与上屏的信息卡同一套，
+     * 两屏风格才连贯。
      *
-     * 2026-10-04 实测踩过：文字写成了 3 行（48px），面板落到 86..122，
-     * 与第二排按钮（114 起）**重叠 8px** —— 面板里的路径被按钮压掉一半。
-     * 两个 Rect 各自都合法，读代码看不出来，是截图才照出来的。
-     * 所以下面加了 w_vbounds：以后谁再加一行字，回归里的
-     * `layout_voverflow` 会直接报出来，而不是等哪次翻截图才发现。 */
-    if (cred_any()) {
-        y = w_wrap(x, y, w,
-                   S(S0363),
-                   w_c(C_SLOT_FG), TEXT_LINE_H);
-    } else {
-        y = w_wrap(x, y, w,
-                   S(S0364),
-                   w_c(C_SLOT_FG), TEXT_LINE_H);
+     * ★ 这块地方的历史（值得记住）：2026-10-04 这里放过一个「配置路径」
+     *   面板，高度算成 3 行，面板落到 86..122，而第二排按钮从 114 起 ——
+     *   **重叠 8px**，路径被按钮压掉一半。两个 Rect 各自都合法，
+     *   读代码看不出来，是截图才照出来的。所以卡片高度必须留余量，
+     *   并且下面有 w_vbounds 兜底。
+     *
+     * ★ 2026-12-07 二次修正：高度改成**按实测量出来的行数**算。
+     *   上一版是硬留 3 行（70 高），中文实际只用 2 行 —— 卡片 30..100，
+     *   文字画到 69 就没了，底下 30px 是一片死区，看起来像"卡片没画满"。
+     *   死区不是小事：它让这块卡片显得比内容重，整屏的重心被它往下拽。
+     *   所以现在先量后画（text_line_count 两个字符串相加），
+     *   中文 2 行 → 52 高，英文 3 行 → 70 高，各按各的来。
+     *
+     * ⚠️ 这里**不能**给行数设上限：4 行的语言要是被 clamp 成 3，
+     *   字会画到卡片外面、压住按钮，比"卡片高一点"难看得多。
+     *   真正的兜底是下面那条 w_vbounds(y, HOME_BTN_Y) ——
+     *   行数一旦超预算，尺寸照实变高，守卫当场报出来。
+     *   守卫要的是"报警"，不是"硬把缺陷压成看不见"。
+     *
+     * ★ 底部那句从 S0365（长句，实测折两行）换成了 S1021/S1024（各一行）。
+     *   现在高度是量出来的、不再硬预算，但这条改动仍然成立：
+     *   同一条信息用一句话说清，比用两句挤在卡片里更容易读。
+     *   句意没丢 —— "不配也能用离线演示"这一层信息保留了。 */
+    {
+        const int   avail_w = (int)(w - 24.0f);
+        int         lines   = text_line_count(cred_any() ? S(S0363) : S(S0364), avail_w)
+                            + text_line_count(cred_any() ? S(S1024) : S(S1021), avail_w);
+        if (lines < 1) lines = 1;
+        const float h   = (float)lines * (float)TEXT_LINE_H + 16.0f;
+        const Rect  box = { x, y, w, h, 0 };
+        const Rect  bar = { x, y, 4.0f, h, 0 };
+        float       ty  = y + 8.0f;
+
+        w_panel(&box, w_c(C_SLOT_PANEL), w_c(C_SLOT_LINE));
+        r_rect(&bar, w_c(cred_any() ? C_SLOT_OK : C_SLOT_ACCENT));
+
+        ty = w_wrap(x + 14.0f, ty, w - 24.0f,
+                    cred_any() ? S(S0363) : S(S0364),
+                    w_c(C_SLOT_FG), TEXT_LINE_H);
+        w_wrap(x + 14.0f, ty, w - 24.0f,
+               cred_any() ? S(S1024) : S(S1021),
+               w_c(C_SLOT_FAINT), TEXT_LINE_H);
+
+        y += h;
     }
-    y = w_wrap(x, y, w,
-               S(S0365),
-               w_c(C_SLOT_ACCENT), TEXT_LINE_H);
+
+    /* 版面下限守卫。
+     *
+     * ★ 2026-12-07 修正：原来写的是 W_BOT_CONTENT_B（=214），那是**内容区**
+     *   的下界，而这一屏的按钮从 HOME_BTN_Y（=114）就开始了 —— 拿 214 当
+     *   上限，等于"卡片就算长到把按钮压住也不报警"。守卫必须表达**期望**：
+     *   卡片不能碰到第一排按钮。卡片现在落到 100，离 114 还有 14px。
+     *   按钮坐标是绝对常量（验收脚本的点击坐标依赖它们），所以判的是卡片。 */
+    w_vbounds((int)y, (int)HOME_BTN_Y);
 
     /* ★★ 2026-10-23 真机反馈：「最上面那个配置路径被挡住了，直接删掉」。
      *

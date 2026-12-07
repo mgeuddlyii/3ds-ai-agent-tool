@@ -297,6 +297,8 @@ static void build_request(const ProviderDef *p, const char *model,
     const int       n_all = (turns && ctx->n_turns > 0) ? ctx->n_turns : 0;
     const int       mtok  = ctx ? ctx->max_tokens : 0;
     bool   first = true;          /* 下一条消息前面要不要逗号 */
+    int    prev  = -1;            /* 上一条写出去的 role：0=assistant 1=user */
+    bool   open  = false;         /* 当前这条的 JSON 字符串**还没闭合** */
     size_t o;
 
     /* ★ 先只写 model，再按需要补 max_tokens，最后才开 messages 数组。
@@ -315,29 +317,102 @@ static void build_request(const ProviderDef *p, const char *model,
     if (*sys)
         first = false;
 
-    /* ---- 2) 历史 ---- */
+    /* ---- 2) 历史 ----
+     *
+     * ★★ 2026-12-06：这里**必须先归并同角色**，否则服务端回 400。
+     *
+     *   用户报的现象是"发出去就 400"，而坏掉的不是请求格式，是**角色序列**。
+     *   OpenAI 系的接口要求 user/assistant 严格交替，连续两条同角色直接拒。
+     *   我们的历史里天然会出现连续 user：
+     *     发一句 → 请求失败 → 界面留一条 skip 的错误气泡 → 再发一句。
+     *   界面上看是"AI 那条是报错"，但 collect_turns() 会跳过 skip 的，
+     *   于是数组变成 [user, user]，两句话之间那条 assistant 从来没存在过。
+     *
+     *   同理，ctx_pick_start() 按字节预算从**前面**砍，砍在哪一条全看长度，
+     *   可能正好砍掉一条 user 让数组以 assistant 开头 —— 也有服务商拒这个。
+     *
+     *   两条都在这里收口（这是唯一决定"发什么上线"的地方）：
+     *     · 首条若是 assistant，丢掉（没有上文可承接，留着也没意义）；
+     *     · 同角色相邻，**合并进上一条**而不是丢掉 —— 丢掉等于把用户
+     *       刚说的话或模型上一轮的答复凭空删了，合并至少内容还在。
+     *   合并的做法是"不闭合字符串"，补两个换行后接着写转义文本，
+     *   不额外占缓冲（req_body 是静态 40KB，挪不动）。
+     *
+     *   ⚠️ 估算器（chat_ctx_estimate）不跟着合并，它只会**高估**几十字节，
+     *      方向是安全的（宁可报多、不可报少）。 */
     {
         int start = ctx_pick_start(turns, n_all, o, user_text);
 
         for (int i = start; i < n_all; ++i) {
+            const int role = turns[i].mine ? 1 : 0;
+
+            if (prev < 0 && role == 0)
+                continue;                 /* 开头不能是 assistant */
+
+            /* 同角色：接着上一条的字符串往下写（补两个换行分隔）。
+             * 这就是上面说的"延迟闭合"——闭合动作推到"确定下一条不同角色"
+             * 或循环结束才做，否则这里补出来的换行会落到字符串外面，
+             * 服务端收到的仍是坏 JSON。 */
+            if (role == prev && open) {
+                o += (size_t)snprintf(req_body + o, sizeof req_body - o,
+                                      "\\n\\n");
+                if (o >= sizeof req_body)
+                    o = sizeof req_body - 1;
+                o = escape_into(req_body, sizeof req_body, o, turns[i].text);
+                continue;
+            }
+
+            if (open) {                   /* 上一条到此为止 */
+                o += (size_t)snprintf(req_body + o, sizeof req_body - o, "\"}");
+                if (o >= sizeof req_body)
+                    o = sizeof req_body - 1;
+                open = false;
+            }
+
             o += (size_t)snprintf(req_body + o, sizeof req_body - o,
                                   "%s{\"role\":\"%s\",\"content\":\"",
                                   first ? "" : ",",
-                                  turns[i].mine ? "user" : "assistant");
+                                  role ? "user" : "assistant");
             if (o >= sizeof req_body)
                 o = sizeof req_body - 1;
             o = escape_into(req_body, sizeof req_body, o, turns[i].text);
-            o += (size_t)snprintf(req_body + o, sizeof req_body - o, "\"}");
             first = false;
+            prev  = role;
+            open  = true;
         }
+
+        /* ⚠️ 这里**不闭合**最后一条：本次这句（第 3 段）可能正好也是 user，
+         *   那就要接在它后面合并，闭合动作交给第 3 段统一做。
+         *   （第一版在这里闭合并补了一个 `if (open)`，结果第 3 段又开一条
+         *   user —— 连续两条 user 原样保留，等于没修。） */
     }
 
-    /* ---- 3) 本次这句 ---- */
-    o += (size_t)snprintf(req_body + o, sizeof req_body - o,
-                          "%s{\"role\":\"user\",\"content\":\"", first ? "" : ",");
-    if (o >= sizeof req_body)
-        o = sizeof req_body - 1;
-    o = escape_into(req_body, sizeof req_body, o, user_text);
+    /* ---- 3) 本次这句 ----
+     *
+     * ★★ 它同样要参与归并。历史末尾是 user 的情况**很常见**：
+     *   上一轮请求失败 → 界面留一条 skip 的错误气泡 → 这次再说一句，
+     *   于是历史里最后一条就是刚才那句 user，紧跟着又是本次这句 user。
+     *   这就是 400 最常见的一种成因（用户实测的那次正是它）。
+     *   合并成一条，内容一个字都不少，只是中间隔两个换行。 */
+    if (prev == 1 && open) {
+        o += (size_t)snprintf(req_body + o, sizeof req_body - o, "\\n\\n");
+        if (o >= sizeof req_body)
+            o = sizeof req_body - 1;
+        o = escape_into(req_body, sizeof req_body, o, user_text);
+    } else {
+        if (open) {                       /* 上一条到此为止 */
+            o += (size_t)snprintf(req_body + o, sizeof req_body - o, "\"}");
+            if (o >= sizeof req_body)
+                o = sizeof req_body - 1;
+        }
+        o += (size_t)snprintf(req_body + o, sizeof req_body - o,
+                              "%s{\"role\":\"user\",\"content\":\"",
+                              first ? "" : ",");
+        if (o >= sizeof req_body)
+            o = sizeof req_body - 1;
+        o = escape_into(req_body, sizeof req_body, o, user_text);
+        o += (size_t)snprintf(req_body + o, sizeof req_body - o, "\"");
+    }
 
     snprintf(req_body + (o < sizeof req_body ? o : sizeof req_body - 1),
              sizeof req_body - (o < sizeof req_body ? o : sizeof req_body - 1),
@@ -538,15 +613,12 @@ static const char *http_word(int code, const char *detail)
  * ----------------------------------------------------------------------- */
 
 static const char DEMO_REPLY[] =
-    "你好，我是一个跑在 3DS 上的小助手。\n"
+    "这条回复是内置的。没联网，也没用你的 Key。\n"
     "\n"
-    "你现在看到的是离线演示：这段文字是内置的，"
-    "没有联网，也没有用你的 Key。留这么一条路，"
-    "是为了在还没配好 Key 的时候，也能先看清界面怎么运作、"
-    "回复是怎么一点一点长出来的。\n"
+    "留这么一条路，是为了在还没配好 Key 的时候，"
+    "也能先看清界面怎么运作、字是怎么一点一点长出来的。\n"
     "\n"
-    "真接上服务商之后，流程和现在完全一样，只是那些字"
-    "会从网络那头一个字一个字流过来。到那时候把服务商换掉就行。";
+    "接上服务商之后流程完全一样，只是那些字会从网络那头流过来。";
 
 /* --------------------------------------------------------------------------
  * 演示：动作分支
@@ -1152,9 +1224,18 @@ static bool open_and_send(const ProviderDef *p, const char *model,
      * （见 httpx.h 里 persist 那段）。语音那边才需要复用。 */
     req.persist     = false;
     req.buf_size    = 0;
-    /* 心跳只在流式这条路挂：非流式请求短、也不需要边收边画。
-     * 挂了反而多一次跨层调用（理由见 HxReq.on_tick）。 */
-    req.on_tick     = stream ? chat_tick_bridge : NULL;
+    /* ★★ 心跳**两条路都挂**（2026-12-06 改）。
+     *
+     *   原先只在流式挂，理由写的是"非流式请求短、不需要边收边画"——
+     *   那个理由是错的，代价用户在真机上撞到了：
+     *   流式一旦失败（例如历史角色不合法被 400），代码退回非流式重发，
+     *   而退回的这条路**没有心跳**，于是整个等待期间 hidScanInput()
+     *   一次都不跑，摇杆彻底死 —— 用户看到的正是"报错之后怎么划都不动"。
+     *
+     *   非流式一次可能等满 60 秒（模型整段想完才回），比流式更需要
+     *   能中途放弃的入口。多出来的开销只是每个心跳一次读键 + 必要时重画，
+     *   相对网络等待可以忽略。 */
+    req.on_tick     = chat_tick_bridge;
 
     err[0]    = '\0';
     g_peek[0] = '\0';

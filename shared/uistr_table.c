@@ -1027,6 +1027,16 @@ static const char *const g_zh[] = {
     "识别失败 · 服务无响应",  /* S1012 */
     "上一句还在识别 · 请稍等",  /* S1013 */
     "已停止 · 保留 %d 字节",  /* S1014 */
+    "本机时钟 %04d-%02d-%02d %02d:%02d",  /* S1015 */
+    "系统固件 %d.%d.%d",  /* S1016 */
+    "电量 %d/5",  /* S1017 */
+    "电量 %d/5（充电中）",  /* S1018 */
+    "SD 剩余 %d MB",  /* S1019 */
+    "失败 HTTP %d · 按 X 重发",  /* S1020 */
+    "不配也能用离线演示。",  /* S1021 */
+    "已就绪，可以开始对话",  /* S1022 */
+    "还没配置，先选服务商和 Key",  /* S1023 */
+    "右上角齿轮可以改设置",  /* S1024 */
 };
 
 static const char *const g_en[] = {
@@ -1390,7 +1400,7 @@ static const char *const g_en[] = {
     "3DS AI Agent Tool",  /* S0358 */
     "NAND not backed up yet? Press Y to hide this reminder",  /* S0359 */
     "Font: %d glyphs — %dx%d — baseline %d",  /* S0360 */
-    "[L/R]Pick [A]Open [L]Settings [X]Key [R]Update [ZL]Guide",  /* S0361 */
+    "[←→]Pick [A]Open [X]Key [ZL]Guide",  /* S0361 */
     "Home",  /* S0362 */
     "Setup complete. Start chatting.",  /* S0363 */
     "No AI set up yet — pick a provider in Providers.",  /* S0364 */
@@ -2044,6 +2054,16 @@ static const char *const g_en[] = {
     "ASR failed · no response",  /* S1012 */
     "Still transcribing · please wait",  /* S1013 */
     "Stopped · %d bytes kept",  /* S1014 */
+    "Device clock %04d-%02d-%02d %02d:%02d",  /* S1015 */
+    "System firmware %d.%d.%d",  /* S1016 */
+    "Battery %d/5",  /* S1017 */
+    "Battery %d/5 (charging)",  /* S1018 */
+    "SD free %d MB",  /* S1019 */
+    "Failed, HTTP %d — press X to resend",  /* S1020 */
+    "You can still try the offline demo.",  /* S1021 */
+    "Ready — start a chat",  /* S1022 */
+    "Not configured — pick a provider and a key",  /* S1023 */
+    "The gear at top right opens settings",  /* S1024 */
 };
 
 /* 供 uistr.c 用（数组本体是 static，只有这几个能出去） */

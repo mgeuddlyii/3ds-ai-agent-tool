@@ -43,7 +43,7 @@ EN = os.path.join(ROOT, "tools", "i18n_en.json")
 
 # 单行绘制：这些函数不折行，宽了就被右边缘裁掉
 SINGLE_LINE = ("w_line", "w_button", "w_top_header", "w_bot_header",
-               "w_bot_footer", "w_top_footer", "w_kv", "w_bullet",
+               "w_bot_footer", "w_top_footer", "w_kv", "w_kv_w", "w_bullet",
                "w_tab", "w_chip", "w_badge")
 
 # 没解析到宽度时用的保守默认（px）。★ 报告里会标出来
@@ -55,6 +55,11 @@ DEFAULT_W = {
     "w_top_footer": 300,
     "w_line": 300,
     "w_kv": 300,
+    # w_kv_w 的宽度是**值列**：实参里是 w - kw，静态读不出来。
+    # 282 = 主页信息卡的几何（w=360 内缩、kw=78），2026-12-07 新增。
+    # ⚠️ 别处若用不同的 kw，这个默认值就不准 —— 报告里的"用的是默认宽度"
+    #    那行会列出它，看到就该知道这一条是粗算而不是实测。
+    "w_kv_w": 282,
     "w_bullet": 280,
     "w_tab": 92,          # 主页格子
     "w_chip": 92,

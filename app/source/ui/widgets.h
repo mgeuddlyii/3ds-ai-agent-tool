@@ -144,9 +144,17 @@ void w_hr(float x, float y, float w, RColor c);
 /* 圆角感面板（本项目只有直角，用 1px 边框 + 浅底代替） */
 void w_panel(const Rect *r, RColor fill, RColor border);
 
-/* 键值对：左列 key 用灰，右列 val 用指定色。返回下一行 y。 */
+/* 键值对：左列 key 用灰，右列 val 用指定色。返回下一行 y。
+ * 宽度取"到屏幕右边距为止" —— 即调用方**没有**自己的容器。 */
 float w_kv(float x, float y, float kw, const char *key, const char *val,
            RColor kc, RColor vc, int line_h);
+
+/* 同上，但值列的可用宽度**由调用方给定**（w = 从 x 起算的整行宽度）。
+ * 放进卡片/面板里时必须用这个：w_kv 不知道容器有多宽，值会一直画到屏幕边距，
+ * 于是贴着卡片右边框，而它的 note_overflow 也按屏幕边距算 —— 版面守卫会瞎。 */
+float w_kv_w(float x, float y, float kw, float w,
+             const char *key, const char *val,
+             RColor kc, RColor vc, int line_h);
 
 /* --------------------------------------------------------------------------
  * 控件
