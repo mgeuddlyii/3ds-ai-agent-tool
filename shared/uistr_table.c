@@ -132,7 +132,7 @@ static const char *const g_zh[] = {
     "未知原因（详情见卡上 status.txt）",  /* S0117 */
     "输入为空 · 按 Y 打开键盘",  /* S0118 */
     "还没读到 API Key —— 按 X 去看怎么弄",  /* S0119 */
-    "正在问…",  /* S0120 */
+    "正在思考…",  /* S0120 */
     "离线演示中 —— 回复来自内置剧本，没有联网",  /* S0121 */
     "正在请求（流式）…",  /* S0122 */
     "正在请求…",  /* S0123 */
@@ -1159,7 +1159,7 @@ static const char *const g_en[] = {
     "Unknown reason (details in status.txt on the card)",  /* S0117 */
     "Empty input — press Y for the keyboard",  /* S0118 */
     "No API key yet — press X to see how to get one",  /* S0119 */
-    "Asking…",  /* S0120 */
+    "Thinking…",  /* S0120 */
     "Offline demo — reply comes from a built-in script, no network",  /* S0121 */
     "Requesting (streaming)…",  /* S0122 */
     "Requesting…",  /* S0123 */
@@ -1723,7 +1723,7 @@ static const char *const g_en[] = {
     "Set up the AI service",  /* S0681 */
     "You need your own API key (request it in the provider's console).",  /* S0682 */
     "Streaming",  /* S0683 */
-    "Two ways: type it in here, or edit key.txt on the card.",  /* S0684 */
+    "Type it here, or edit key.txt on the card.",  /* S0684 */
     "Left works now; right can wait",  /* S0685 */
     "Step 4 — AI service",  /* S0686 */
     "You can also fill in a custom URL and a model;",  /* S0687 */
@@ -1754,14 +1754,14 @@ static const char *const g_en[] = {
     "This is an old 3DS; big transfers are clearly slower (not broken).",  /* S0712 */
     "Pairing code",  /* S0713 */
     "(not fetched yet, press Y)",  /* S0714 */
-    "Type the four digits above into the PC page, then press 'Pair'.",  /* S0715 */
+    "Enter the 4 digits on the PC page, then Pair.",  /* S0715 */
     "On the PC (open the script there first)",  /* S0716 */
     "No listing yet. Press A to read it once.",  /* S0717 */
     "(no name)",  /* S0718 */
     "(some file names were too long to list)",  /* S0719 */
     "…more, use Down to scroll",  /* S0720 */
     "Paired; the page lists your PC files",  /* S0721 */
-    "Not paired — type these four digits on the PC first",  /* S0722 */
+    "Not paired — enter these 4 digits on the PC",  /* S0722 */
     "Transfer",  /* S0723 */
     "Done",  /* S0724 */
     "Interrupted",  /* S0725 */
