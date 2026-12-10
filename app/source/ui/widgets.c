@@ -23,45 +23,50 @@
  * ----------------------------------------------------------------------- */
 
 static const RColor THEMES[][C_SLOT_COUNT] = {
-    /* ---- W_THEME_LIGHT：白底 + 青 ---- */
+    /* ---- W_THEME_LIGHT：白底 + 青 ----
+     * ★ 2026-12-09 提亮一档（用户反馈"有点老气"）：主色从 Material Teal 600
+     *   (#009688) 换成更亮更饱和的 #00A99D；FG 从纯灰黑改成带一点蓝调的
+     *   #17212B —— 纯灰在白色上偏"打印稿"，蓝调更像现代界面。
+     *   背景只从 #FFFFFF 挪到 #FBFCFE：ink 判据是"与背景差 40 以上"，
+     *   动太多会让所有截图判据漂移，而这不到 4 的差值肉眼几乎看不出。 */
     {
-        R_RGB(0xFF, 0xFF, 0xFF),   /* BG      */
-        R_RGB(0x1A, 0x1A, 0x1A),   /* FG      */
-        R_RGB(0x75, 0x75, 0x75),   /* MUTED   */
-        R_RGB(0xA8, 0xA8, 0xA8),   /* FAINT   */
-        R_RGB(0x00, 0x96, 0x88),   /* ACCENT  */
-        R_RGB(0x00, 0x69, 0x5C),   /* ACC_DK  */
-        R_RGB(0xE2, 0xF3, 0xF1),   /* ACC_LT  */
-        R_RGB(0xDD, 0xDD, 0xDD),   /* LINE    */
-        R_RGB(0xF5, 0xF7, 0xF7),   /* PANEL   */
+        R_RGB(0xFB, 0xFC, 0xFE),   /* BG      */
+        R_RGB(0x17, 0x21, 0x2B),   /* FG      */
+        R_RGB(0x6E, 0x7C, 0x86),   /* MUTED   */
+        R_RGB(0xAC, 0xB8, 0xC0),   /* FAINT   */
+        R_RGB(0x00, 0xA9, 0x9D),   /* ACCENT  */
+        R_RGB(0x00, 0x79, 0x6E),   /* ACC_DK  */
+        R_RGB(0xDF, 0xF4, 0xF1),   /* ACC_LT  */
+        R_RGB(0xE3, 0xE9, 0xEC),   /* LINE    */
+        R_RGB(0xF2, 0xF7, 0xF9),   /* PANEL   */
         R_RGB(0x2E, 0x7D, 0x32),   /* OK      */
         R_RGB(0xD3, 0x2F, 0x2F),   /* WARN    */
         R_RGB(0xFF, 0xF6, 0xD9),   /* WARN_BG */
         R_RGB(0xE8, 0xC4, 0x4A),   /* WARN_LN */
         R_RGB(0x8A, 0x64, 0x00),   /* WARN_DK */
-        R_RGB(0xA8, 0xA8, 0xA8),   /* DIS_FG  */
-        R_RGB(0xF4, 0xF4, 0xF4),   /* DIS_BG  */
-        R_RGB(0xE2, 0xE2, 0xE2),   /* DIS_LN  */
-        R_RGB(0x00, 0x69, 0x5C),   /* GEN     */
+        R_RGB(0xAC, 0xB8, 0xC0),   /* DIS_FG  */
+        R_RGB(0xF3, 0xF5, 0xF7),   /* DIS_BG  */
+        R_RGB(0xE3, 0xE7, 0xEA),   /* DIS_LN  */
+        R_RGB(0x00, 0x79, 0x6E),   /* GEN     */
     },
     /* ---- W_THEME_DARK：深灰蓝底 + 亮青 ---- */
     {
-        R_RGB(0x16, 0x1B, 0x1E),   /* BG      */
-        R_RGB(0xE6, 0xEA, 0xEC),   /* FG      */
-        R_RGB(0x97, 0xA2, 0xA8),   /* MUTED   */
-        R_RGB(0x60, 0x6B, 0x72),   /* FAINT   */
-        R_RGB(0x2A, 0xC7, 0xB6),   /* ACCENT  */
-        R_RGB(0x18, 0x9C, 0x8F),   /* ACC_DK  */
-        R_RGB(0x11, 0x2B, 0x2A),   /* ACC_LT  */
-        R_RGB(0x2E, 0x38, 0x3D),   /* LINE    */
-        R_RGB(0x1E, 0x24, 0x28),   /* PANEL   */
+        R_RGB(0x13, 0x1A, 0x20),   /* BG      */
+        R_RGB(0xE9, 0xEF, 0xF3),   /* FG      */
+        R_RGB(0x9B, 0xAA, 0xB3),   /* MUTED   */
+        R_RGB(0x5E, 0x6D, 0x77),   /* FAINT   */
+        R_RGB(0x37, 0xD8, 0xC6),   /* ACCENT  */
+        R_RGB(0x1A, 0xA3, 0x98),   /* ACC_DK  */
+        R_RGB(0x0F, 0x2E, 0x2C),   /* ACC_LT  */
+        R_RGB(0x2C, 0x3A, 0x42),   /* LINE    */
+        R_RGB(0x1B, 0x25, 0x2C),   /* PANEL   */
         R_RGB(0x5C, 0xC8, 0x6A),   /* OK      */
         R_RGB(0xFF, 0x6B, 0x6B),   /* WARN    */
         R_RGB(0x2A, 0x22, 0x14),   /* WARN_BG */
         R_RGB(0x7A, 0x63, 0x22),   /* WARN_LN */
         R_RGB(0xF0, 0xC4, 0x5A),   /* WARN_DK */
         R_RGB(0x55, 0x5F, 0x65),   /* DIS_FG  */
-        R_RGB(0x1C, 0x21, 0x24),   /* DIS_BG  */
+        R_RGB(0x1B, 0x22, 0x28),   /* DIS_BG  */
         R_RGB(0x2A, 0x32, 0x36),   /* DIS_LN  */
         R_RGB(0x4A, 0xE3, 0xD0),   /* GEN     */
     },
@@ -286,6 +291,10 @@ static RColor header_fg(void)
                                                : w_c(C_SLOT_BG);
 }
 
+/* 两色混合（t = 0..ANIM_ONE）。定义在文件后半部分（w_button 那边），
+ * 而页眉的高光要用它 —— 这里先声明，别为了调用顺序把实现搬来搬去。 */
+static RColor mix_col(RColor a, RColor b, int t);
+
 void w_top_header(const char *title, const char *right)
 {
     /* 装饰文字不跟阅读区放大（矩形高度写死，2 倍会被裁） */
@@ -293,6 +302,9 @@ void w_top_header(const char *title, const char *right)
     r_text_scale_set(100);
     r_rect(&(Rect){ 0, 0, R_TOP_W, W_TOP_HEADER_H, 0 }, header_bg());
     r_rect(&(Rect){ 0, W_TOP_HEADER_H - 2, R_TOP_W, 2, 0 }, w_c(C_SLOT_ACC_DK));
+    /* ★ 2026-12-09：顶部 1px 高光 —— 同样的色块，加这一条就"像一块玻璃"
+     *   而不是一条胶带。两个主题下都成立（浅青+白更亮，深青+白提亮）。 */
+    r_hline(0, 0, R_TOP_W, mix_col(header_bg(), R_RGB(0xFF, 0xFF, 0xFF), 55));
 
     note_overflow(title, 260);
     r_text(&(Rect){ W_TOP_MARGIN, 3, 260, 16, 0 }, title, header_fg());
@@ -680,6 +692,14 @@ void w_button(const Rect *r, const char *label, int state)
 
     r_rect(&b, fill);
     r_frame_rect(&b, border, 1);
+
+    /* ★ 2026-12-09：底部 1px 暗边 —— 纯软件渲染没有阴影可用，
+     *   一条贴着底边的深色线就能让按钮"有厚度"，这是改动最小、
+     *   在所有配色下都成立的一招。按下时（t > 0）不画：那一刻
+     *   按钮本来就该是"压进去"的样子，再加深会显得脏。 */
+    if (t < 0.5f)
+        r_hline(b.x + 1.0f, b.y + b.h - 1.0f, b.w - 2.0f,
+                mix_col(border, w_c(C_SLOT_FG), 40));
 
     /* 选中态再加一圈内描边，在 3DS 的小屏上比换色更容易看出焦点。
      * 按下时省掉它：两道边框叠着看会以为按钮变厚了。 */

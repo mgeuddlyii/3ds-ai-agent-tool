@@ -871,17 +871,17 @@ static const char *const g_zh[] = {
     "界面语言",  /* S0856 */
     "AI 记忆",  /* S0857 */
     "回复长度",  /* S0858 */
-    "上下文轮数",  /* S0859 */
+    "上下文条数",  /* S0859 */
     "回答语言",  /* S0860 */
     "短",  /* S0861 */
     "长",  /* S0862 */
     "跟随界面",  /* S0863 */
-    "%d 轮",  /* S0864 */
+    "%d 条",  /* S0864 */
     "AI 记忆已保存（%d 字节）",  /* S0865 */
     "AI 记忆已清空",  /* S0866 */
     "想让 AI 一直记住的事：你的偏好、习惯、在玩的游戏。每次提问都会先带上它。",  /* S0867 */
     "回复多长。短省 token，长更详细。",  /* S0868 */
-    "带几轮之前的对话。轮数多更连贯，但请求更大。",  /* S0869 */
+    "带几条之前的对话。条数多更连贯，但请求更大。",  /* S0869 */
     "AI 用什么语言回答。跟界面走就是界面语言。",  /* S0870 */
     "按 ←/→ 换语言",  /* S0871 */
     "选一个界面语言。以后随时能在设置里改。",  /* S0872 */
@@ -922,7 +922,7 @@ static const char *const g_zh[] = {
     "点环看上下文用量",  /* S0907 */
     "上一条触到了请求体上限，内容被截断",  /* S0908 */
     "API 密钥",  /* S0909 */
-    "左右键在 4 / 8 / 12 轮之间切换。就是每次带上最近几轮对话 —— 带得多，它记得更久，但每次请求更贵、更慢。",  /* S0910 */
+    "左右键在 4 / 8 / 16 / 24 条之间切换。就是每次带上最近几条对话 —— 带得多，它记得更久，但每次请求更贵、更慢。",  /* S0910 */
     "你想让它扮演什么角色？比如「你是资深攻略助手」。留空就是它自己的默认性格。",  /* S0911 */
     "工作台",  /* S0912 */
     "主题色",  /* S0913 */
@@ -1037,6 +1037,10 @@ static const char *const g_zh[] = {
     "已就绪，可以开始对话",  /* S1022 */
     "还没配置，先选服务商和 Key",  /* S1023 */
     "右上角齿轮可以改设置",  /* S1024 */
+    "窗口按默认模型估算，非精确值",  /* S1025 */
+    "约 %s / %s（%d%%）",  /* S1026 */
+    "压缩",  /* S1027 */
+    "已压缩 %d 条，屏幕历史保留",  /* S1028 */
 };
 
 static const char *const g_en[] = {
@@ -1898,17 +1902,17 @@ static const char *const g_en[] = {
     "UI language",  /* S0856 */
     "Memory",  /* S0857 */
     "Reply length",  /* S0858 */
-    "Turns",  /* S0859 */
+    "Msgs",  /* S0859 */
     "Answer language",  /* S0860 */
     "Short",  /* S0861 */
     "Long",  /* S0862 */
     "Same as UI",  /* S0863 */
-    "%d turns",  /* S0864 */
+    "%d msgs",  /* S0864 */
     "AI memory saved (%d bytes)",  /* S0865 */
     "AI memory cleared",  /* S0866 */
     "Things the AI should always remember: your preferences, habits, the games you play. Sent ahead of every message.",  /* S0867 */
     "How long replies are. Short saves tokens; long gives detail.",  /* S0868 */
-    "How many earlier messages are sent. More turns is more coherent but a bigger request.",  /* S0869 */
+    "How many earlier messages are sent. More messages is more coherent but a bigger request.",  /* S0869 */
     "Which language the AI answers in. Same as UI follows the interface.",  /* S0870 */
     "Press Left/Right to switch",  /* S0871 */
     "Pick the interface language. You can change it later in Settings.",  /* S0872 */
@@ -1949,7 +1953,7 @@ static const char *const g_en[] = {
     "Tap the ring for context usage",  /* S0907 */
     "Last request hit the body limit; content was truncated",  /* S0908 */
     "API key",  /* S0909 */
-    "Left/right cycles 4 / 8 / 12 turns. This is how many recent turns are carried into each request — more means it remembers longer, but every request costs more and is slower.",  /* S0910 */
+    "Left/right cycles 4 / 8 / 16 / 24 messages. How many recent messages go into each request — more remembers longer, but costs more and is slower.",  /* S0910 */
     "What role should it play? e.g. 'You are a seasoned walkthrough assistant'. Empty leaves its own default personality.",  /* S0911 */
     "Workbench",  /* S0912 */
     "Accent color",  /* S0913 */
@@ -2064,6 +2068,10 @@ static const char *const g_en[] = {
     "Ready — start a chat",  /* S1022 */
     "Not configured — pick a provider and a key",  /* S1023 */
     "The gear at top right opens settings",  /* S1024 */
+    "Window estimated from the default model",  /* S1025 */
+    "~%s / %s (%d%%)",  /* S1026 */
+    "Compress",  /* S1027 */
+    "Compressed %d msgs (screen history kept)",  /* S1028 */
 };
 
 /* 供 uistr.c 用（数组本体是 static，只有这几个能出去） */

@@ -71,7 +71,7 @@ typedef struct {
 
 /* 上下文轮数。下限 2（至少能接上一句），上限 24（再多请求体就顶到边了）。 */
 #define CONFIG_CTX_MIN  2
-#define CONFIG_CTX_MAX  24
+#define CONFIG_CTX_MAX  48
 
 typedef struct {
     char provider[24];

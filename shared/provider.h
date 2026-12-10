@@ -144,3 +144,16 @@ const ProviderDef *provider_default(void);
  *   而界面会显示"没配网址"，不会静默变成离线演示（离线判据是 offline 字段）。
  */
 void provider_set_custom(const char *base_url, const char *model);
+
+/* 这一家的**默认模型**能吃多少上下文（token）。0 = 不知道。
+ *
+ * 为什么单独一个函数、而不是往 ProviderDef 里加字段：
+ *   那个表是 13 个静态初始化块，加字段就是改 13 处（还容易漏），
+ *   而窗口值是**近似**的、以后会变 —— 集中在一张表里更好维护。
+ *
+ * ⚠️ 这些数字是"该家默认模型"的公开窗口大小，**不是逐模型精确值**：
+ *   同一家换个模型窗口就变（比如 moonshot-v1-8k 只有 8K，
+ *   而 kimi 的其它型号是 128K）。所以界面上必须写"估算"，
+ *   不能拿它当计费依据。查不到的一律填 0，让调用方退回字节预算。
+ */
+int provider_ctx_tokens(const ProviderDef *p);

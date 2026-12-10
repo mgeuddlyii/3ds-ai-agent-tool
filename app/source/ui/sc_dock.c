@@ -964,6 +964,47 @@ static char   g_ime_title[40];
  * 由 dockui_ime_allow_send() 打开，ime_open/close 时复位。 */
 static bool   g_ime_sendable;
 
+/* ★★ 2026-12-08 用户要的「按键要有反馈」（明确说过不要震动）。
+ *
+ * 为什么不能只靠现成的 W_BTN_PRESSED：
+ *   那个状态画的是"手指此刻还按在屏幕上"。而触摸点击从按下到抬起
+ *   常常只有 60~100ms（4~6 帧）—— 抬起来立刻恢复，眼睛几乎捕捉不到；
+ *   物理键（A/X/Y/SELECT）更是**完全没有**反馈，因为那几格按钮
+ *   从来不知道"刚刚被按过"。
+ *
+ * 做法：记住「最后按的是哪一格 + 按下时刻」，在 130ms 内继续按
+ *   "按下"的样子画（整格变成主色 + 下沉）。130ms 是眼睛能看清、
+ *   又不会拖到影响下一个字的长度。主循环每帧都重绘，到点自然恢复，
+ *   所以不需要定时器，也不会留下"某个键一直亮着"的残影。
+ *
+ * 为什么用编号而不是 Rect 做键：同一格在翻页/切符号页之后位置会变，
+ *   而"刚刚按的是第几号键"与位置无关。
+ *
+ * ★ New 3DS 本身没有震动马达，所以"不震动"不是省事，是唯一选项；
+ *   能给的只有视觉反馈，那就要给到"看得见"。
+ */
+#define IME_HIT_MS        130
+#define IME_ID_KEY(r, c)  ((r) * 32 + (c))
+#define IME_ID_CAND(i)    (200 + (i))
+#define IME_ID_ACT(i)     (300 + (i))
+
+static int g_ime_hit_id = -1;
+static u64 g_ime_hit_ms;
+
+static void ime_flash(int id)
+{
+    g_ime_hit_id = id;
+    g_ime_hit_ms = osGetTime();
+}
+
+/* 这一格现在要不要按"按下"的样子画 */
+static bool ime_flashing(int id)
+{
+    if (id < 0 || g_ime_hit_id != id)
+        return false;
+    return (osGetTime() - g_ime_hit_ms) < IME_HIT_MS;
+}
+
 void dockui_ime_allow_send(bool on)
 {
     g_ime_sendable = on;
@@ -995,6 +1036,7 @@ void dockui_edit_close(void)
     g_ime_edit = false;
     g_ime_sendable = false;
     g_send_req = false;
+    g_ime_hit_id = -1;          /* 同上：别让下次打开先闪一下 */
     g_ime_title[0] = '\0';
     ime_reset();
 }
@@ -1100,11 +1142,14 @@ void dockui_render_ime(void)
              * 屏上已经画了一半 —— 看起来像"按了个字母程序就没了"。
              * 2026-10-27 加这层防护：宁可不画，也不崩。 */
             const char *c = (k < n) ? ime_cand(k) : NULL;
+            /* 按下反馈：手指正在按，或者刚刚按过（130ms 内）——
+             * 后者是这次加的重点，抬手之后还能看见一下。 */
+            const bool hit = app_touch_on(&r) || ime_flashing(IME_ID_CAND(i));
 
             if (c && c[0])
                 w_button(&r, c,
-                         (k == 0 ? W_BTN_PRIMARY : W_BTN_NORMAL)
-                         | (app_touch_on(&r) ? W_BTN_PRESSED : 0));
+                         hit ? (W_BTN_SELECTED | W_BTN_PRESSED)
+                             : (k == 0 ? W_BTN_PRIMARY : W_BTN_NORMAL));
             else
                 w_button(&r, " ", W_BTN_DISABLED);
         }
@@ -1157,7 +1202,9 @@ void dockui_render_ime(void)
         for (int col = 0; col < len; ++col) {
             Rect r = ime_key_rect(row, col);
             char k[2] = { keys[col], 0 };
-            w_button(&r, k, (app_touch_on(&r) ? W_BTN_PRESSED : 0));
+            const bool hit = app_touch_on(&r) || ime_flashing(IME_ID_KEY(row, col));
+
+            w_button(&r, k, hit ? (W_BTN_SELECTED | W_BTN_PRESSED) : 0);
         }
     }
 
@@ -1165,16 +1212,28 @@ void dockui_render_ime(void)
     {
         Rect a0 = ime_act_rect(0), a1 = ime_act_rect(1);
         Rect a2 = ime_act_rect(2), a3 = ime_act_rect(3), a4 = ime_act_rect(4);
+        /* 动作键的反馈对物理键尤其重要 —— 那几格没有"手指按在屏幕上"
+         * 这个信号，不闪就完全看不出按到了。 */
+        const int hit0 = app_touch_on(&a0) || ime_flashing(IME_ID_ACT(0));
+        const int hit1 = app_touch_on(&a1) || ime_flashing(IME_ID_ACT(1));
+        const int hit2 = app_touch_on(&a2) || ime_flashing(IME_ID_ACT(2));
+        const int hit3 = app_touch_on(&a3) || ime_flashing(IME_ID_ACT(3));
+        const int hit4 = app_touch_on(&a4) || ime_flashing(IME_ID_ACT(4));
 
-        w_button(&a0, g_sym_page ? "abc" : "123", W_BTN_NORMAL);
-        w_button(&a1, "空格", W_BTN_NORMAL);
-        w_button(&a2, "退格", W_BTN_NORMAL);
-        w_button(&a3, "上屏", W_BTN_NORMAL);
+        w_button(&a0, g_sym_page ? "abc" : "123",
+                 hit0 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
+        w_button(&a1, "空格",
+                 hit1 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
+        w_button(&a2, "退格",
+                 hit2 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
+        w_button(&a3, "上屏",
+                 hit3 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
         /* 最后一格：对话页是「发送」（主色 —— 这是"打完就走"的那一下，
          * 不做成主色的话五个按钮长得一样，用户还得读一遍字才找到出口）；
          * 别的宿主是「收起」（那里"发送"没有意义）。 */
         w_button(&a4, g_ime_sendable ? "发送" : "收起",
-                 g_ime_sendable ? W_BTN_PRIMARY : W_BTN_NORMAL);
+                 hit4 ? (W_BTN_SELECTED | W_BTN_PRESSED)
+                      : (g_ime_sendable ? W_BTN_PRIMARY : W_BTN_NORMAL));
     }
 
     /* 提示行：右手边要留给页码，所以只写四个键、不带 "=" 与多余空格。
@@ -1200,6 +1259,7 @@ bool dockui_ime_touch(int tx, int ty)
             Rect r = ime_cand_rect(i);
             int k = base + i;
             if (k < n && ime_cand(k) && w_hit(&r, tx, ty)) {
+                ime_flash(IME_ID_CAND(i));
                 ime_commit_idx(k);
                 return true;
             }
@@ -1214,6 +1274,7 @@ bool dockui_ime_touch(int tx, int ty)
             Rect r = ime_key_rect(row, col);
             if (w_hit(&r, tx, ty)) {
                 char ch = keys[col];
+                ime_flash(IME_ID_KEY(row, col));
                 g_cpage = 0;
                 if (ch >= 'a' && ch <= 'z') {
                     /* 字母进拼音引擎（可能要组候选） */
@@ -1236,16 +1297,21 @@ bool dockui_ime_touch(int tx, int ty)
     {
         Rect a0 = ime_act_rect(0), a1 = ime_act_rect(1);
         Rect a2 = ime_act_rect(2), a3 = ime_act_rect(3), a4 = ime_act_rect(4);
-        if (w_hit(&a0, tx, ty)) { g_sym_page = !g_sym_page; g_cpage = 0; return true; }
+        if (w_hit(&a0, tx, ty)) { ime_flash(IME_ID_ACT(0));
+                                  g_sym_page = !g_sym_page; g_cpage = 0; return true; }
         if (w_hit(&a1, tx, ty)) {
             int nc = ime_cand_count();
+            ime_flash(IME_ID_ACT(1));
             if (nc > 0) ime_commit_idx(0);
             ime_append(" ");
             return true;
         }
-        if (w_hit(&a2, tx, ty)) { g_cpage = 0; ime_backspace(); return true; }
-        if (w_hit(&a3, tx, ty)) { ime_commit_idx(0); return true; }
+        if (w_hit(&a2, tx, ty)) { ime_flash(IME_ID_ACT(2));
+                                  g_cpage = 0; ime_backspace(); return true; }
+        if (w_hit(&a3, tx, ty)) { ime_flash(IME_ID_ACT(3));
+                                  ime_commit_idx(0); return true; }
         if (w_hit(&a4, tx, ty)) {
+            ime_flash(IME_ID_ACT(4));
             /* 还在拼的那一段先上屏，再决定发还是收 ——
              * 不先上屏的话，"ni" 会留在输入串里，发出去的是没有它的半句话。 */
             int nc = ime_cand_count();
@@ -1263,14 +1329,15 @@ void dockui_ime_keys(u32 down)
 {
     /* 翻页：L/R 两个键（左右方向键留给"移动光标"的未来用途，
      * 这里先用肩键，不会和任何东西冲突）。 */
-    if (down & KEY_L) { if (g_cpage > 0) --g_cpage; return; }
-    if (down & KEY_R) { ++g_cpage; return; }
+    if (down & KEY_L) { ime_flash(IME_ID_ACT(0));
+                        if (g_cpage > 0) --g_cpage; return; }
+    if (down & KEY_R) { ime_flash(IME_ID_ACT(0)); ++g_cpage; return; }
 
     /* ★ B 不在这里处理了：宿主屏（sc_chat / sc_keyedit 等）已经在
      *   自己的 handle 最前面统一接管 —— 有输入就先清、没有就退屏。
      *   留在这里会造成"两处各吃一次"，正是真机上"按 B 没反应"的来源。 */
-    if (down & KEY_A) { ime_commit_idx(0); return; }
-    if (down & KEY_X) { g_cpage = 0; ime_backspace(); return; }
+    if (down & KEY_A) { ime_flash(IME_ID_ACT(3)); ime_commit_idx(0); return; }
+    if (down & KEY_X) { ime_flash(IME_ID_ACT(2)); g_cpage = 0; ime_backspace(); return; }
 
     /* ★★ 2026-11-18 用户反馈：「打完了发不上去，我只有退到主页面后才能发送」。
      *
@@ -1290,6 +1357,7 @@ void dockui_ime_keys(u32 down)
     if (g_ime_sendable && (down & KEY_Y)) {
         int nc = ime_cand_count();
 
+        ime_flash(IME_ID_ACT(4));
         if (nc > 0)
             ime_commit_idx(0);
         g_send_req = true;
@@ -1299,6 +1367,7 @@ void dockui_ime_keys(u32 down)
     if (g_ime_sendable && (down & KEY_SELECT)) {
         int nc = ime_cand_count();
 
+        ime_flash(IME_ID_ACT(4));
         if (nc > 0)
             ime_commit_idx(0);
         g_ime = false;              /* 只收起键盘；字已经在上屏目标里了 */
@@ -1308,6 +1377,7 @@ void dockui_ime_keys(u32 down)
     if (down & KEY_Y) {             /* 非对话页：老行为，Y = 空格 */
         int nc = ime_cand_count();
 
+        ime_flash(IME_ID_ACT(1));
         if (nc > 0)
             ime_commit_idx(0);
         ime_append(" ");
@@ -1576,9 +1646,9 @@ static void opt_value(int i, char *out, size_t n)
             snprintf(out, n, "%s", thinking_name(c->ai.thinking));
         break;
     case 1: {
-        /* 0 的含义是"用默认"，而默认就是 8 轮 —— 直接显示实际生效的轮数，
-         * 比显示"默认"两个字有用（用户问的是"它记得几轮"）。 */
-        int t = c->ai.context_turns > 0 ? c->ai.context_turns : 8;
+        /* 0 的含义是"用默认"，而默认就是 16 条 —— 直接显示实际生效的条数，
+         * 比显示"默认"两个字有用（用户问的是"它记得多少"）。 */
+        int t = c->ai.context_turns > 0 ? c->ai.context_turns : 16;
         snprintf(out, n, S(S0864), t);
         break;
     }
@@ -1637,8 +1707,10 @@ static void opt_step(int i, int delta)
         app_status_set(S(S0900), thinking_name(c->ai.thinking));
         break;
     case 1: {
-        /* 0(默认) -> 4 -> 8 -> 12 -> 0，和设置屏同一串档位 */
-        static const int kTurn[] = { 0, 4, 8, 12 };
+        /* 8 -> 16 -> 24 -> 48 -> 8，和设置屏同一串档位（2026-12-09 起）
+         * ★ 去掉原来的 0（"默认"）档：默认值已经改成 16，还留一个 0 只会让
+         *   循环里两项看起来一样。4 档是"用户想少带/多带"能感知到的最小集合。 */
+        static const int kTurn[] = { 8, 16, 24, 48 };
         int k = 0;
         for (int j = 0; j < 4; ++j)
             if (kTurn[j] == c->ai.context_turns) { k = j; break; }
@@ -2159,6 +2231,9 @@ void dockui_ime_close(void)
     g_ime = false;
     g_ime_sendable = false;
     g_send_req = false;
+    /* 清掉"刚刚按过哪一格"：留着的话下次打开键盘会先闪一下，
+     * 看起来像自己按到了什么。 */
+    g_ime_hit_id = -1;
 }
 
 void dockui_rail_rect(int i, float *x, float *y, float *w, float *h)

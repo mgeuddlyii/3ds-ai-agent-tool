@@ -454,13 +454,17 @@ static void page_step(int dir)
              dir, g_cursor + 1, g_top_row + 1);
 }
 
-/* 轮数按 4/8/12 循环。不做 +1 递增：用户要的是"少带点/多带点"，
- * 4 和 5 轮的实际差别看不出，徒增按键次数。 */
+/* 条数按 8/16/24/48 循环。不做 +1 递增：用户要的是"少带点/多带点"，
+ * 4 和 5 的实际差别看不出，徒增按键次数。
+ * ★ 2026-12-09：原来只到 12，用户明确反馈"12 太少" —— 而且 12 是**条**不是
+ *   轮（一条 = 一句话，一问一答算两条，长回复还会被切成多块），
+ *   实际记住的比标签看起来更少。上限跟 CONFIG_CTX_MAX 对齐到 24。 */
 static void cycle_ctx_turns(void)
 {
     AppConfig *c = app_cfg();
-    c->ai.context_turns = (c->ai.context_turns <= 4) ? 8
-                        : (c->ai.context_turns <= 8) ? 12 : 4;
+    c->ai.context_turns = (c->ai.context_turns <= 8) ? 16
+                        : (c->ai.context_turns <= 16) ? 24
+                        : (c->ai.context_turns <= 24) ? 48 : 8;
     app_cfg_dirty();
     app_cfg_save_now();
     app_note("settings: context_turns=%d", c->ai.context_turns);

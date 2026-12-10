@@ -25,6 +25,7 @@
     python tools/manual/make_manual.py <源 Manual.bcma> <输出 Manual.bcma>
 """
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -36,6 +37,56 @@ from lz10 import decompress as lz10_decompress
 TEXT_PATCHES = [
     ("日本語", "中文版"),
 ]
+
+from manual_texts import LANGS, LANG_NAMES
+
+
+def utf16_jp(blob, min_chars=2):
+    """扫出含**假名**的 UTF-16LE 串。
+
+    为什么用假名当判据：BCLYT 里同时存在结构名（ASCII）和正文（UTF-16）。
+    按 UTF-16 硬读时 "pane" 会变成汉字（'慰ㅮL'），和真汉字分不开；
+    但**真正的日文正文一定有假名**，结构名不会有 —— 这条判据把两者分开。
+    """
+    out = []
+    i, n = 0, len(blob)
+    while i + 1 < n:
+        j = i
+        chars = []
+        while j + 1 < n:
+            cp = blob[j] | (blob[j + 1] << 8)
+            if cp == 0 or cp < 0x20 or (0x7F <= cp < 0xA0):
+                break
+            if 0xD800 <= cp <= 0xDFFF or 0xE000 <= cp <= 0xF8FF:
+                break
+            chars.append(chr(cp))
+            j += 2
+        s = "".join(chars)
+        if len(s) >= min_chars and any("\u3040" <= c <= "\u30ff" for c in s):
+            out.append((i, s, j - i + 2))
+            i = j + 2
+        else:
+            i += 1
+    return out
+
+
+def fill_cn(blob, lines):
+    """把含假名的串按顺序换成 lines，**总字节数不变**。返回 (新 blob, 用掉几句)。"""
+    runs = utf16_jp(blob)
+    out = bytearray(blob)
+    li = 0
+    for off, _text, nbytes in runs:
+        slots = nbytes // 2 - 1          # 不含结尾 \0 的字符数
+        s = lines[li] if li < len(lines) else ""
+        li += 1
+        if len(s) > slots:
+            s = s[:slots]                # 塞不下就截断，绝不放宽长度
+        s = s + " " * (slots - len(s))
+        raw = s.encode("utf-16-le") + b"\x00\x00"
+        if len(raw) != nbytes:           # 自检：长度必须一模一样
+            raise ValueError("填充长度不符：%d != %d" % (len(raw), nbytes))
+        out[off:off + nbytes] = raw
+    return bytes(out), min(li, len(lines))
 
 
 def u16(b, o):
@@ -59,7 +110,8 @@ def patch_text(blob, old, new, where):
     return blob.replace(a, b), n
 
 
-def build(src_path, out_path, add_langs=("CHN_zh",), keep_jpn=True):
+def build(src_path, out_path, add_langs=("CHN_zh", "TWN_zh", "USA_en"),
+          keep_jpn=False):
     src = open(src_path, "rb").read()
     if src[0:4] != b"darc":
         raise ValueError("源文件不是 darc：%r" % src[0:4])
@@ -113,6 +165,38 @@ def build(src_path, out_path, add_langs=("CHN_zh",), keep_jpn=True):
         for k in lang_src:
             del inner[k]
             log.append("  移除原语言槽 %s" % k)
+
+    # 3.5) 多语言正文：每个语言槽各填自己的稿子。
+    #      3DS 的 HOME 菜单按**系统语言**挑槽（中文系统读 CHN_zh，英文读 USA_en），
+    #      哪个槽缺了就退回去念日文原版 —— 所以三套都要有。
+    for tag in add_langs:
+        if tag not in LANGS:
+            continue
+        for kind in ("index", "large", "small"):
+            k = "%s_%s.arc" % (tag, kind)
+            if k not in inner:
+                continue
+            sub = darc.read(inner[k])
+            for p, node in darc.walk(sub):
+                if node.is_dir or not p.endswith(".bclyt"):
+                    continue
+                m = re.search(r"Page_(\d{3})", p)
+                if not m:
+                    if p.endswith("Index.bclyt"):
+                        node.data, used = fill_cn(node.data, LANGS[tag]["index"])
+                        log.append("  %s %s 填入 %d 句" % (tag, p, used))
+                    continue
+                page = int(m.group(1))
+                lines = LANGS[tag]["pages"].get(page)
+                if "_bg." in p:
+                    # 背景层的页码：英文槽别写中文，否则英文系统上会冒出"第 1 页"
+                    lines = (["第 %d 页" % (page + 1)] if tag != "USA_en"
+                             else ["Page %d" % (page + 1)])
+                if not lines:
+                    continue
+                node.data, used = fill_cn(node.data, lines)
+                log.append("  %s %s 填入 %d 句" % (tag, p, used))
+            inner[k] = darc.write(sub)
 
     # 4) 重建顶层树：按名字表顺序，内层全部重新 LZ10 压缩
     order = [c.name for c in top.children]

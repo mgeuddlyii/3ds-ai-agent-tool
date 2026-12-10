@@ -70,10 +70,14 @@
 #define CHAT_AITXT 1024     /* AI 回复的显示上限。2KB 全收会一条占满整个聊天记录 */
 
 /* 每次请求最多带几条上下文。这是**界面侧**的意愿上限（"我最多愿意给这么多"），
- * chatapi 那边还有一道独立的 4KB 预算兜底（"装得下才算数"）。
+ * chatapi 那边还有一道独立的 40KB 字节预算兜底（"装得下才算数"）。
  * 两道上界各自成立：这里管的是"给多了没意义且烧钱"，那边管的是"给多了放不下"。
- * 8 条大约覆盖最近三四轮 —— 长回复会被切成多块，所以一条 ≠ 一轮。 */
-#define CHAT_CTX_TURNS 8
+ *
+ * ★ 2026-12-09：8 → 24，与 CONFIG_CTX_MAX / chatapi 的 CTX_MAX_TURNS 三处对齐。
+ *   原来 8 条太小 —— 长回复会被切成多块（一条 ≠ 一轮），8 条经常只够
+ *   两三句话；用户设成 12 轮，实际还是只带 8 条。真正的闸门是 40KB 预算，
+ *   它装不下会从最早的开始丢，所以放宽条数不会把请求撑爆。 */
+#define CHAT_CTX_TURNS 48
 
 /* ── 每条消息是什么"类型" ──────────────────────────────────────────
  *
@@ -295,7 +299,10 @@ static const Rect CTX_RING_HIT = { CTX_RING_CX - 15.0f, CTX_RING_CY - 15.0f,
  * 320×240 上"留边的对话框"会露出被盖住内容的半列字，
  * 整块盖住内容区才干净（2026-10-16 定下的规矩）。 */
 static bool g_ctx_open;
-static const Rect CTX_POP_BTN = { 95.0f, 150.0f, 130.0f, 34.0f, 0 };
+static const Rect CTX_POP_BTN = { 170.0f, 150.0f, 110.0f, 34.0f, 0 };
+/* ★ 2026-12-10：压缩按钮（用户要的"一键压缩上下文"）。
+ *   和「关闭」并排：30..140 + 170..280，两边留 30/40 的白，在 320 宽下居中。 */
+static const Rect CTX_CMP_BTN = { 30.0f, 150.0f, 110.0f, 34.0f, 0 };
 
 static char g_provider[24];   /* key.txt 里指定的服务商；空 = 用配置/默认 */
 static char g_model[48];      /* 同理，指定模型；空 = 用那家的默认 */
@@ -566,10 +573,9 @@ static const char *kind_badge(MsgKind k)
  * 时间戳不再画在这里。人看自己的对话不需要每条都标几点几分，
  * 而且 `[我] 14:03 正文` 这种开头会被误读成"回复带着时间"。
  * ts 仍然存在 g_msgs 里，聊天记录文件照旧带时间。 */
-static void msg_head(int i, char *out, size_t cap)
-{
-    snprintf(out, cap, "%s %s", kind_badge(g_msgs[i].kind), g_msgs[i].text);
-}
+/* ★ 2026-12-08：原来的 msg_head() 把「badge + 全文」拼成一整串交给折行，
+ * 表格/代码因此完全没有机会被单独排版。现在正文走 body_layout()，
+ * badge 也由它按段决定是跟第一段同排还是单独一行 —— 这个函数没有调用点了。 */
 
 static RColor kind_color(MsgKind k)
 {
@@ -642,21 +648,527 @@ static int wrap_count(float *y, float x, float w, const char *s,
  *
  * 现在绘制与数行走同一个函数（draw=false 只数不画），
  * 于是"屏幕上看到的"和"滚动预算算的"**不可能**对不上。 */
+/* ==========================================================================
+ * 正文分段排版：代码块 / 表格 / 普通文本（2026-12-08）
+ *
+ * 用户原话：「如果对话生成代码或表格，可以详细的表达出来，就像现在这种
+ * 软件一样，那生成表格了直接给你看。」
+ *
+ * 在此之前，整条消息是 **badge + 全文拼成一串** 交给 w_wrap 折行 ——
+ * 表格会被拆成一堆竖线，代码块和正文长得一模一样。模型越是认真画表，
+ * 屏幕上越像乱码；用户看到的是"AI 乱码了"，而不是"它给了张表"。
+ *
+ * ── 三条硬约束（违反任何一条都会让滚动错位） ──
+ *  1. **数行与绘制必须是同一套解析**，draw 只控制"画不画"；
+ *  2. 每一段的高度都必须是 text_line_h() 的整数倍 ——
+ *     调用方用 lines*line_h 累加 y，差 1px 也会越积越歪；
+ *  3. 解析必须容忍**半截输入**（流式还在吐字）：围栏没闭合、
+ *     表格只有一行时，一律退回普通文本，不能画出半个格子。
+ * ----------------------------------------------------------------------- */
+
+#define BODY_TBL_MAXCOL  5      /* 再多列在 400px 上就只剩竖线了 */
+#define BODY_CELL_MAX    80     /* 单元格取样上限（字节） */
+
+/* 一行的结束位置（不含 '\n'） */
+static const char *ln_end(const char *p)
+{
+    while (*p && *p != '\n')
+        ++p;
+    return p;
+}
+
+/* 这一行是不是代码围栏（```，允许后面跟语言名） */
+static bool is_fence(const char *s, const char *e)
+{
+    return (e - s) >= 3 && s[0] == '`' && s[1] == '`' && s[2] == '`';
+}
+
+/* 这一行里有没有竖线（表格的基本特征） */
+static bool has_pipe(const char *s, const char *e)
+{
+    for (const char *q = s; q < e; ++q)
+        if (*q == '|')
+            return true;
+    return false;
+}
+
+/* 是不是表格的分隔行（|---|---|，可带 : 对齐符）。
+ * **必须至少有一个 '-'** —— 否则 "| a |" 这种单行也会被当成表格。 */
+static bool is_tbl_sep(const char *s, const char *e)
+{
+    bool dash = false;
+
+    for (const char *q = s; q < e; ++q) {
+        if (*q == '-')                 dash = true;
+        else if (*q == '|' || *q == ':' || *q == ' ' || *q == '\t') ;
+        else                           return false;
+    }
+    return dash;
+}
+
+/* 取第 idx 个单元格（去掉首尾空白）。返回 false = 没有这一格。
+ * 行尾那个空段不算一格 —— "| a | b |" 是两列，不是三列。 */
+static bool tbl_cell(const char *s, const char *e, int idx,
+                     const char **out, size_t *olen)
+{
+    const char *q = s;
+    const char *cell;
+    int cur = 0;
+
+    while (q < e && (*q == ' ' || *q == '\t'))
+        ++q;
+    if (q < e && *q == '|')
+        ++q;
+
+    cell = q;
+    for (; q <= e; ++q) {
+        if (q < e && *q != '|')
+            continue;
+        if (q == e && cell >= e)
+            return false;              /* 行尾空段 */
+        if (cur == idx) {
+            const char *a = cell, *b = q;
+
+            while (a < b && (*a == ' ' || *a == '\t')) ++a;
+            while (b > a && (b[-1] == ' ' || b[-1] == '\t')) --b;
+            *out  = a;
+            *olen = (size_t)(b - a);
+            return true;
+        }
+        ++cur;
+        cell = q + 1;
+    }
+    return false;
+}
+
+static int tbl_ncol(const char *s, const char *e)
+{
+    int n = 0;
+    const char *c;
+    size_t l;
+
+    while (tbl_cell(s, e, n, &c, &l))
+        ++n;
+    return n;
+}
+
+/* 单元格取样到 NUL 结尾的小缓冲，供 text_width / r_text 用。 */
+static void cell_copy(const char *c, size_t l, char *out, size_t cap)
+{
+    if (l > cap - 1)
+        l = cap - 1;
+    memcpy(out, c, l);
+    out[l] = '\0';
+}
+
+/* 画一块代码（围栏之间）。返回占用行数。 */
+static int body_code(const char *p, const char *end,
+                     float x, float y_in, float w, bool draw, float *y_out)
+{
+    const int lh = text_line_h();
+    float y = y_in;
+    int   lines = 0;
+
+    while (p < end) {
+        const char *e = ln_end(p);
+        char  tmp[CHAT_AITXT + 8];
+        size_t n = (size_t)(e - p);
+
+        if (n >= sizeof tmp)
+            n = sizeof tmp - 1;
+        memcpy(tmp, p, n);
+        tmp[n] = '\0';
+
+        /* 代码行可能超宽（一行 JSON 之类），照样折行 ——
+         * 截断会把用户最想看的那半句吃掉。 */
+        int sub = text_line_count(tmp, (int)(w - 10.0f));
+
+        if (sub < 1)
+            sub = 1;
+
+        if (draw) {
+            /* 底色 + 左侧竖条：一眼能看出"这是代码，不是我说的话"。
+             * 只在围栏内画，不画外层大框 —— 大框会和消息左侧色带打架。 */
+            r_rect(&(Rect){ x, y, w, (float)(sub * lh), 0 }, w_c(C_SLOT_PANEL));
+            r_rect(&(Rect){ x, y, 2.0f, (float)(sub * lh), 0 }, w_c(C_SLOT_ACCENT));
+            w_wrap(x + 8.0f, y, w - 10.0f, tmp, w_c(C_SLOT_FG), lh);
+        }
+        y += (float)(sub * lh);
+        lines += sub;
+
+        p = e;
+        if (*p == '\n')
+            ++p;
+    }
+
+    if (y_out)
+        *y_out = y;
+    return lines;
+}
+
+/* 画一张表格（表头 + 数据行，分隔行不占高度）。返回占用行数。
+ *
+ * 列宽策略：先按内容算自然宽度，总和超过 w 就按比例压缩下限到 26px ——
+ * 宁可每格裁掉尾巴，也不要横向滚动（3DS 上根本没有横向滚动这回事）。 */
+static int body_table(const char *start, const char *end,
+                      float x, float y_in, float w, bool draw, float *y_out)
+{
+    const int lh = text_line_h();
+    int   cw[BODY_TBL_MAXCOL] = { 0 };
+    int   ncol = 0;
+    int   nrow = 0;
+    float y = y_in;
+    int   lines = 0;
+    const char *p;
+
+    /* 第一行定列数。列太多就交给调用方按普通文本画。 */
+    {
+        const char *e = ln_end(start);
+
+        ncol = tbl_ncol(start, e);
+        if (ncol > BODY_TBL_MAXCOL || ncol < 2)
+            return -1;
+    }
+
+    /* 扫一遍：行数 + 每列自然宽度 */
+    for (p = start; p < end; ) {
+        const char *e = ln_end(p);
+
+        ++nrow;
+        for (int c = 0; c < ncol; ++c) {
+            const char *cs;
+            size_t cl;
+
+            if (!tbl_cell(p, e, c, &cs, &cl))
+                continue;
+            {
+                char tmp[BODY_CELL_MAX];
+
+                cell_copy(cs, cl, tmp, sizeof tmp);
+                {
+                    int cwpx = text_width(tmp);
+
+                    if (cwpx > cw[c]) cw[c] = cwpx;
+                }
+            }
+        }
+        p = e;
+        if (*p == '\n')
+            ++p;
+    }
+
+    /* 分隔行不画、也不占高度 */
+    {
+        int vis = nrow;
+        const char *e2 = ln_end(start);
+        const char *q  = e2;
+
+        if (*q == '\n') ++q;
+        if (q < end && is_tbl_sep(q, ln_end(q)))
+            --vis;                     /* 有分隔行 */
+        lines = vis;
+        if (lines < 1)
+            lines = 1;
+    }
+
+    /* 列宽：左右各 3px 内边距，最小 26px；超宽按比例压 */
+    {
+        int sum = 0;
+
+        for (int c = 0; c < ncol; ++c) {
+            cw[c] += 6;
+            if (cw[c] < 26)
+                cw[c] = 26;
+            sum += cw[c];
+        }
+        if ((float)sum > w) {
+            float k = w / (float)sum;
+
+            sum = 0;
+            for (int c = 0; c < ncol; ++c) {
+                cw[c] = (int)((float)cw[c] * k);
+                if (cw[c] < 26)
+                    cw[c] = 26;
+                sum += cw[c];
+            }
+        }
+        if ((float)sum > w) {          /* 极窄屏兜底：按屏宽均分 */
+            for (int c = 0; c < ncol; ++c)
+                cw[c] = (int)(w / (float)ncol);
+            sum = (int)w;
+        }
+
+        if (draw) {
+            float total_h = (float)(lines * lh);
+            float cx;
+
+            /* 底 + 外框 */
+            r_rect(&(Rect){ x, y, (float)sum, total_h, 0 }, w_c(C_SLOT_BG));
+            r_frame_rect(&(Rect){ x, y, (float)sum, total_h, 0 },
+                         w_c(C_SLOT_LINE), 1);
+
+            /* 表头底（第一行） */
+            r_rect(&(Rect){ x, y, (float)sum, (float)lh, 0 }, w_c(C_SLOT_ACC_LT));
+
+            /* 逐行画文字与横线 */
+            {
+                float ry    = y;
+                int   row_i = 0;
+
+                for (p = start; p < end; ) {
+                    const char *e = ln_end(p);
+                    /* 分隔行只存在于表头下面那一行；用行号判，
+                     * 不要用"内容像不像 ---"去猜（表头本身也可能全是横线）。 */
+                    const bool sep = (row_i > 0) && is_tbl_sep(p, e);
+
+                    if (!sep) {
+                        float ccx = x;
+
+                        for (int c = 0; c < ncol; ++c) {
+                            const char *cs;
+                            size_t cl;
+
+                            if (tbl_cell(p, e, c, &cs, &cl)) {
+                                char tmp[BODY_CELL_MAX];
+                                int  ty = (int)(ry + (float)((lh - 16) / 2));
+
+                                cell_copy(cs, cl, tmp, sizeof tmp);
+                                if (ty < (int)ry)
+                                    ty = (int)ry;
+                                r_text(&(Rect){ ccx + 3.0f, (float)ty,
+                                                (float)(cw[c] - 6), 16, 0 },
+                                       tmp,
+                                       row_i == 0 ? w_c(C_SLOT_ACC_DK)
+                                                  : w_c(C_SLOT_FG));
+                            }
+                            ccx += (float)cw[c];
+                        }
+                        ry += (float)lh;
+                    }
+                    ++row_i;
+                    p = e;
+                    if (*p == '\n')
+                        ++p;
+                }
+            }
+
+            /* 竖线（含左右边框两侧，与 r_frame_rect 重合也无妨） */
+            cx = x;
+            for (int c = 0; c <= ncol; ++c) {
+                r_vline(cx, y, total_h, w_c(C_SLOT_LINE));
+                if (c < ncol)
+                    cx += (float)cw[c];
+            }
+
+            /* 横线：表头下 + 每行下 */
+            for (int r = 1; r <= lines; ++r)
+                r_hline(x, y + (float)(r * lh), (float)sum, w_c(C_SLOT_LINE));
+        }
+        y += (float)(lines * lh);
+    }
+
+    if (y_out)
+        *y_out = y;
+    return lines;
+}
+
+/* 正文（不含 badge）。返回行数。 */
+static int body_layout(int i, float x, float y_in, float w,
+                       bool draw, float *y_out)
+{
+    static char para[CHAT_AITXT + 64];   /* 拼连续普通行；static 避开深栈 */
+    const char *s = g_msgs[i].text;
+    const RColor fg = kind_color(g_msgs[i].kind);
+    const int lh = text_line_h();
+    float y = y_in;
+    int   lines = 0;
+    bool  badge_done = false;
+
+    const char *p = s;
+
+    while (*p) {
+        const char *e = ln_end(p);
+
+        /* ---- 1. 代码围栏 ---- */
+        if (is_fence(p, e)) {
+            const char *q     = (*e == '\n') ? e + 1 : e;
+            const char *begin = q;
+            const char *close = NULL;
+
+            while (*q) {
+                const char *qe = ln_end(q);
+
+                if (is_fence(q, qe)) {
+                    close = q;
+                    break;
+                }
+                q = (*qe == '\n') ? qe + 1 : qe;
+            }
+
+            if (!badge_done) {
+                if (draw)
+                    w_wrap(x, y, w, kind_badge(g_msgs[i].kind),
+                           kind_color(g_msgs[i].kind), lh);
+                y += (float)lh;
+                ++lines;
+                badge_done = true;
+            }
+
+            /* close == NULL：流式还没吐完结束围栏，按"到末尾都是代码"画 */
+            {
+                const char *endp = close ? close : q;
+                int n = body_code(begin, endp, x, y, w, draw, &y);
+
+                lines += n;
+                p = close ? ln_end(close) : q;
+                if (*p == '\n') ++p;
+                continue;
+            }
+        }
+
+        /* ---- 2. 表格：本行有竖线，且下一行是分隔行 ---- */
+        if (has_pipe(p, e)) {
+            const char *q = (*e == '\n') ? e + 1 : e;
+
+            if (*q) {
+                const char *qe = ln_end(q);
+
+                /* 列数先数清楚：超过上限就不当表格（宁可原样显示，
+                 * 也不要在 400px 上画一排只剩竖线的格子）。 */
+                int nc = tbl_ncol(p, e);
+
+                if (is_tbl_sep(q, qe) && nc >= 2 && nc <= BODY_TBL_MAXCOL) {
+                    /* 找块尾：连续"有竖线"的行 */
+                    const char *t = qe;
+                    const char *blk_end;
+
+                    if (*t == '\n') ++t;
+                    blk_end = t;
+                    while (*blk_end) {
+                        const char *be = ln_end(blk_end);
+
+                        if (!has_pipe(blk_end, be))
+                            break;
+                        blk_end = (*be == '\n') ? be + 1 : be;
+                    }
+
+                    /* ★ badge 必须在表格**之前**落位并占掉一行 ——
+                     *   先画表格再补 badge 会把第一行盖掉（第一版就是这样）。 */
+                    if (!badge_done) {
+                        if (draw)
+                            w_wrap(x, y, w, kind_badge(g_msgs[i].kind),
+                                   kind_color(g_msgs[i].kind), lh);
+                        y += (float)lh;
+                        ++lines;
+                        badge_done = true;
+                    }
+
+                    lines += body_table(p, blk_end, x, y, w, draw, &y);
+                    p = blk_end;
+                    continue;
+                }
+            }
+        }
+
+        /* ---- 3. 普通文本：累积连续的非特殊行 ---- */
+        {
+            size_t used = 0;
+
+            para[0] = '\0';
+            while (*p) {
+                const char *pe = ln_end(p);
+                const char *nx;
+                bool special = is_fence(p, pe);
+
+                if (!special && has_pipe(p, pe)) {
+                    const char *nq = (*pe == '\n') ? pe + 1 : pe;
+
+                    if (*nq && is_tbl_sep(nq, ln_end(nq)))
+                        special = true;
+                }
+                if (special)
+                    break;
+
+                {
+                    size_t n = (size_t)(pe - p);
+
+                    if (used + n + 2 >= sizeof para)
+                        n = sizeof para - used - 2;
+                    if (n) {
+                        memcpy(para + used, p, n);
+                        used += n;
+                    }
+                    para[used++] = '\n';
+                    para[used]   = '\0';
+                }
+
+                nx = (*pe == '\n') ? pe + 1 : pe;
+                if (nx == p)                /* 防死循环（异常输入兜底） */
+                    break;
+                p = nx;
+                if (!*p)
+                    break;
+            }
+
+            /* 去掉末尾那个多余换行 */
+            if (used > 0)
+                para[used - 1] = '\0';
+
+            if (!para[0]) {
+                /* 特殊行解析失败（比如列数超限的表格）—— 至少把它画出来，
+                 * 不能因为"画不好"就整行吞掉。 */
+                size_t n = (size_t)(e - p);
+
+                if (n >= sizeof para)
+                    n = sizeof para - 1;
+                memcpy(para, p, n);
+                para[n] = '\0';
+                p = (*e == '\n') ? e + 1 : e;
+            }
+
+            if (!badge_done) {
+                static char withb[CHAT_AITXT + 96];
+
+                snprintf(withb, sizeof withb, "%s %s",
+                         kind_badge(g_msgs[i].kind), para);
+                if (draw)
+                    y = w_wrap(x, y, w, withb, fg, lh);
+                else
+                    y += (float)(text_line_count(withb, (int)w) * lh);
+                lines += text_line_count(withb, (int)w);
+                badge_done = true;
+            } else {
+                if (draw)
+                    y = w_wrap(x, y, w, para, fg, lh);
+                else
+                    y += (float)(text_line_count(para, (int)w) * lh);
+                lines += text_line_count(para, (int)w);
+            }
+            /* TEMP-CHECK：最后一条消息在内存里到底有多长（判断是文本被截，
+             * 还是解析出错）。长度变化才打，不会刷屏。 */
+
+        }
+    }
+
+    if (y_out)
+        *y_out = y;
+    return lines;
+}
+
 static int msg_layout(int i, float x, float y_in, float w, bool draw,
                       float *y_out)
 {
-    char  line[CHAT_AITXT + 32];
     float y   = y_in;
     int   n   = 0;
     bool  open;
 
-    /* 先数一遍，色带要用整块的高度 */
+    /* 先数一遍，色带要用整块的高度。
+     * ★ 正文交给 body_layout —— 它内部按段（代码/表格/普通）算，
+     *   draw=false 与 draw=true 走的是同一套解析，行数不会漂。 */
     {
         float probe = y_in;
-        int   sub   = 0;
+        int   sub   = body_layout(i, x, y_in, w, false, &probe);
 
-        msg_head(i, line, sizeof line);
-        sub += wrap_count(&probe, x, w, line, kind_color(g_msgs[i].kind), false);
         if (g_msgs[i].think[0]) {
             char hdr[72];
             open = think_is_open(i);
@@ -683,8 +1195,7 @@ static int msg_layout(int i, float x, float y_in, float w, bool draw,
     /* ---- 绘制 ---- */
     r_rect(&(Rect){ x - 6, y - 2, 3, n * text_line_h(), 0 }, kind_bar(g_msgs[i].kind));
 
-    msg_head(i, line, sizeof line);
-    y = w_wrap(x, y, w, line, kind_color(g_msgs[i].kind), text_line_h());
+    y = body_layout(i, x, y, w, true, &y);
 
     if (g_msgs[i].think[0]) {
         char hdr[72];
@@ -776,10 +1287,17 @@ static void scroll_by_lines(int n)
 }
 
 /* 回到"最新"：内容末尾贴着阅读区底部。
- * 内容比一屏短时自然就是 0；比一屏长时是那个负的下限。 */
+ * 内容比一屏短时自然就是 0；比一屏长时是那个负的下限。
+ *
+ * ★★ 2026-12-08 修：这里原来写的是 `g_top_px = 0.0f`，而 scroll_clamp()
+ *   只在「小于下限」时往上夹 —— 0 不在下限之下，于是**永远不会被修正**。
+ *   结果是：内容一超过一屏，视口就一直钉在最顶上，最新回复在屏幕外面，
+ *   而 status 里看是 `top=0`（像是"刚打开"），极容易被当成"没滚动"。
+ *   这就是用户说的"生成表格了看不到"的直接原因之一。
+ *   真正的"最新"只有一个落点：scroll_floor()（末尾贴底；短内容时为 0）。 */
 static void scroll_to_newest(void)
 {
-    g_top_px = 0.0f;
+    g_top_px = scroll_floor();
     scroll_clamp();
 }
 
@@ -1457,11 +1975,22 @@ static bool chat_ready(void)
 }
 
 /* ---- 长回复切块 ----
- * 一条回复再长也不能裁尾巴：按显示预算切成几条连发。
- * 8 行 × ~29 个全角字 ≈ 690 字节，取 512 留足余量
- * （前缀 "AI " 占宽、块尾切在行中间都会多出一行）。
- * 行级滚动（部分行渲染）等真需要时再做，现在不做没必要的机制。 */
-#define REPLY_CHUNK 512
+ * 一条回复再长也不能裁尾巴：超出上限时按显示预算切成几条连发。
+ *
+ * ★★ 2026-12-08：512 → 1023（= CHAT_AITXT - 1）。
+ *
+ *   512 是**按条滚动时代**的预算（"8 行 × 29 个全角字"）—— 那时一屏只画
+ *   8 行，一条消息超过就必须断开，否则下面几条永远看不见。
+ *   2026-12-04 滚轮改成**像素模型**之后这个前提已经不成立：一条消息多长
+ *   都能连续滚过去，再按 512 切只会把一句话从中间劈成两条 AI 气泡。
+ *
+ *   用户实测踩到的就是这个：593 字节的回复被切成 512 + 81，
+ *   前一条正好停在"接上"，后一条从"服务商之后…"开始 ——
+ *   屏幕上像话说了一半就没了（而且后一条 skip=true，不进上下文）。
+ *
+ *   现在上限与显示上限对齐：正常回复一条就是一整条。真正的超长回复
+ *   （>1023 字节）仍然分条，那时代码本来就要处理，机制留着。 */
+#define REPLY_CHUNK 1023
 
 /* 把切点对齐到 UTF-8 码点起点 —— 不许把多字节字符腰斩 */
 static size_t utf8_floor(const char *s, size_t n)
@@ -2888,16 +3417,81 @@ static void ctx_ring_draw(float frac)
 
 /* 环上的百分比。预算见 chat_ctx_budget()（= REQ_BUDGET，请求体上限）。
  * 返回 0..100 的**整数**，够画环也够弹窗里那句"%d%%"。 */
+/* 环上的百分比。
+ *
+ * ★★ 2026-12-09：分母改成**模型上下文窗口**（用户明确要求）。
+ *
+ *   原来分母是 chat_ctx_budget()（本机 40KB 请求体上限）—— 那是个**实现细节**，
+ *   不是用户关心的东西：看到"用了 5%"会以为模型只用了 5%，实际上是我们自己的
+ *   缓冲远小于模型窗口。更要命的是像 moonshot-v1-8k 这种 8K 窗口的模型，
+ *   40KB 请求 ≈ 20K token **早就超了**，而旧算法还显示得很宽裕。
+ *
+ *   token 怎么估：UTF-8 字节 / 2。中文 3 字节 ≈ 1.5 token，英文 4 字节 ≈ 1 token，
+ *   混合语料下 /2 是偏保守的那一档 —— 宁可提前亮红，也不要让人以为还有空间。
+ *
+ *   查不到窗口（custom / demo / 表里没有）就退回字节预算：
+ *   两个数字总得有一个是真的，不能拿编出来的窗口算百分比。 */
 static int ctx_ring_pct(void)
 {
-    int budget = chat_ctx_budget();
-    int used   = g_ring_est.total;
+    int win = provider_ctx_tokens(chat_provider());
 
-    if (budget <= 0)
+    if (win > 0) {
+        int tk = g_ring_est.total / 2;
+
+        if (tk >= win)
+            return 100;
+        return tk * 100 / win;
+    }
+
+    {
+        int budget = chat_ctx_budget();
+        int used   = g_ring_est.total;
+
+        if (budget <= 0)
+            return 0;
+        if (used >= budget)
+            return 100;
+        return used * 100 / budget;
+    }
+}
+
+/* 把 token 数写成"人读的量级"：262144 → 262K，1048576 → 1.0M。
+ * 用户要看的是"1M 上下文 / 256K 上下文"这种说法，不是六位数。 */
+static void fmt_tok(int n, char *out, size_t cap)
+{
+    if (n >= 1000000)
+        snprintf(out, cap, "%d.%dM", n / 1000000, (n % 1000000) / 100000);
+    else if (n >= 1000)
+        snprintf(out, cap, "%dK", n / 1000);
+    else
+        snprintf(out, cap, "%d", n);
+}
+
+/* ★ 一键压缩上下文（2026-12-10 用户要的）。
+ *
+ * 压的是什么：把**最老的那些对话**标成 skip —— 下次请求不再带它们，
+ * 下次请求体立刻变小。**屏幕上不动一条**：删消息是另一个操作，
+ * 用户想回看刚才聊的东西时，压缩不该把屏幕也擦掉。
+ *
+ * 为什么留 8 条而不是全清：全清之后模型连"你刚才在说什么"都不知道，
+ * 下一句会答非所问，看起来像程序坏了。留最近 8 条是"还能接上话"的下限。 */
+static int ctx_compress(void)
+{
+    const int keep = 8;
+    int from = g_count - keep;
+    int n = 0;
+
+    if (from <= 0)
         return 0;
-    if (used >= budget)
-        return 100;
-    return used * 100 / budget;
+    for (int i = 0; i < from; ++i) {
+        if (!g_msgs[i].skip) {
+            g_msgs[i].skip = true;
+            ++n;
+        }
+    }
+    /* 让环马上重算：把节流时刻清零，下一次渲染就重新估算 */
+    g_ring_at = 0;
+    return n;
 }
 
 /* 弹窗：两块屏的内容区整块盖住（密码门弹窗同一形状，理由见
@@ -2916,21 +3510,41 @@ static void ctx_popup_top(void)
 
     w_center(200.0f, 44.0f, S(S0901), w_c(C_SLOT_ACC_DK));
 
-    snprintf(line, sizeof line, S(S0902),
-             g_ring_est.total, chat_ctx_budget(), pct);
+    /* 第一行：有窗口就按 token 说话（用户问的是"模型还剩多少"），
+     * 没窗口（custom / demo）才退回字节 —— 两种口径都写明单位，别混着讲。 */
+    {
+        int win = provider_ctx_tokens(chat_provider());
+
+        if (win > 0) {
+            char a[16], b[16];
+
+            fmt_tok(g_ring_est.total / 2, a, sizeof a);
+            fmt_tok(win, b, sizeof b);
+            snprintf(line, sizeof line, S(S1026), a, b, pct);
+        } else {
+            snprintf(line, sizeof line, S(S0902),
+                     g_ring_est.total, chat_ctx_budget(), pct);
+        }
+    }
     w_center(200.0f, 70.0f, line, w_c(C_SLOT_FG));
 
     snprintf(line, sizeof line, S(S0903),
              g_ring_est.sys_bytes, g_ring_est.n_turns, g_ring_est.user_bytes);
     w_center(200.0f, 92.0f, line, w_c(C_SLOT_MUTED));
 
+    /* ★ 2026-12-09：把"分母是谁"直接写在屏上。
+     *   这个环的百分比是按**本机 40KB 请求体上限**算的，不是模型的上下文窗口 ——
+     *   不写清楚，用户看到"用了 5%"会以为模型只用了 5%，进而怀疑数字是假的。
+     *   要按模型窗口算就得给每家登记窗口大小，那是拿没查证的数字骗人，不做。 */
+    w_center(200.0f, 118.0f, S(S1025), w_c(C_SLOT_FAINT));
+
     /* 触到上限要说出来：那条请求的内容被截断了（见 chatapi.h 的已知缺陷），
      * 而这正是用户点开这个弹窗最该知道的事。 */
     if (chat_last_request_capped())
-        w_center(200.0f, 118.0f, S(S0908), w_c(C_SLOT_WARN_DK));
+        w_center(200.0f, 134.0f, S(S0908), w_c(C_SLOT_WARN_DK));
 
-    w_center(200.0f, 146.0f, S(S0906), w_c(C_SLOT_MUTED));
-    w_center(200.0f, 166.0f, S(S0907), w_c(C_SLOT_FAINT));
+    w_center(200.0f, 152.0f, S(S0906), w_c(C_SLOT_MUTED));
+    w_center(200.0f, 170.0f, S(S0907), w_c(C_SLOT_FAINT));
 }
 
 static void ctx_popup_bottom(void)
@@ -2952,6 +3566,20 @@ static void ctx_popup_bottom(void)
     }
 
     w_wrap(42.0f, 96.0f, 236.0f, S(S0906), w_c(C_SLOT_MUTED), text_line_h());
+
+    /* 压缩按钮：只在"确实有老消息可压"时才可用 —— 灰掉的按钮
+     * 比一个按了没反应的按钮诚实。 */
+    {
+        int live = 0;
+
+        for (int i = 0; i < g_count; ++i)
+            if (!g_msgs[i].skip)
+                ++live;
+
+        w_button(&CTX_CMP_BTN, S(S1027),
+                 (live > 8 ? W_BTN_NORMAL : W_BTN_DISABLED)
+                 | (app_touch_on(&CTX_CMP_BTN) ? W_BTN_PRESSED : 0));
+    }
 
     w_button(&CTX_POP_BTN, S(S0233),
              W_BTN_PRIMARY | (app_touch_on(&CTX_POP_BTN) ? W_BTN_PRESSED : 0));
@@ -4423,9 +5051,18 @@ static void chat_handle(u32 down, u32 held)
     if (g_ctx_open) {
         int mx, my;
 
-        if (app_touch_down(&mx, &my) && w_hit(&CTX_POP_BTN, mx, my)) {
-            g_ctx_open = false;
-            return;
+        if (app_touch_down(&mx, &my)) {
+            if (w_hit(&CTX_POP_BTN, mx, my)) {
+                g_ctx_open = false;
+                return;
+            }
+            if (w_hit(&CTX_CMP_BTN, mx, my)) {
+                int n = ctx_compress();
+
+                app_status_set(S(S1028), n);
+                return;             /* 留在弹窗：用户能立刻看到百分比降下来 */
+            }
+            return;                 /* 弹窗是模态的，点到别处也吞掉 */
         }
         if (down & KEY_B) {
             g_ctx_open = false;

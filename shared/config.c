@@ -136,7 +136,9 @@ void config_defaults(AppConfig *cfg)
     cfg->ai.system_prompt[0] = '\0';
     cfg->ai.memory[0]        = '\0';
     cfg->ai.reply_len        = 1;      /* 中：短会显得敷衍，长会拖慢 */
-    cfg->ai.context_turns    = 8;      /* 够接上几句，又不至于把请求撑爆 */
+    cfg->ai.context_turns    = 16;     /* ★ 2026-12-09：8 → 16。8 条只够两三句话，
+                                        * 用户普遍反馈"它忘得快"；真正的闸门是
+                                        * chatapi 的 40KB 字节预算，装不下会自己丢。 */
     cfg->ai.reply_lang       = 0;      /* 跟随界面：多数人希望两者一致 */
     /* 自定义地址默认空 —— 只有用户主动选「自定义」并填了才用得上。
      * 空着是安全的：provider 不是 "custom" 时这一项根本不参与拼 URL。 */
@@ -209,7 +211,7 @@ void config_clamp(AppConfig *cfg)
     if (cfg->ai.reply_len < CONFIG_REPLY_SHORT) cfg->ai.reply_len = CONFIG_REPLY_SHORT;
     if (cfg->ai.reply_len > CONFIG_REPLY_LONG)  cfg->ai.reply_len = CONFIG_REPLY_LONG;
     if (cfg->ai.reply_lang < 0 || cfg->ai.reply_lang > 2) cfg->ai.reply_lang = 0;
-    if (cfg->ai.context_turns <= 0) cfg->ai.context_turns = 8;
+    if (cfg->ai.context_turns <= 0) cfg->ai.context_turns = 16;
     if (cfg->ai.context_turns < CONFIG_CTX_MIN) cfg->ai.context_turns = CONFIG_CTX_MIN;
     if (cfg->ai.context_turns > CONFIG_CTX_MAX) cfg->ai.context_turns = CONFIG_CTX_MAX;
 

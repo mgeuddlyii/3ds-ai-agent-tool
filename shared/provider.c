@@ -319,3 +319,36 @@ const ProviderDef *provider_find(const char *name)
     }
     return provider_default();
 }
+
+/* 各家默认模型的上下文窗口（token，近似值）。
+ * 0 / 不在表里 = 不知道 —— 调用方要退回"按本机请求体预算算"，
+ * 绝不能拿一个编出来的数字去算百分比。
+ *
+ * 数值来源：各家官方对**默认模型**公开的 context length（2026-12 复核）。
+ * moonshot 那行是 8192 而不是 128K，因为默认模型名里就写着 v1-8k ——
+ * 这一条恰好说明了为什么不能"按家一律 128K"。 */
+int provider_ctx_tokens(const ProviderDef *p)
+{
+    static const struct { const char *name; int tok; } WIN[] = {
+        { "deepseek",    65536   },   /* deepseek-chat（V3 系）64K */
+        { "zhipu",       131072  },   /* glm-4-flash 128K */
+        { "ark",         262144  },   /* doubao-seed-1.6 256K */
+        { "moonshot",    8192    },   /* moonshot-v1-8k —— 名字即窗口 */
+        { "dashscope",   131072  },   /* qwen-plus 128K */
+        { "siliconflow", 65536   },   /* DeepSeek-V3 64K */
+        { "hunyuan",     32768   },   /* hunyuan-turbos 32K */
+        { "minimax",     245760  },   /* abab6.5s 240K */
+        { "openai",      131072  },   /* gpt-4o-mini 128K */
+        { "gemini",      1048576 },   /* gemini-2.0-flash 1M */
+        { "grok",        131072  },   /* grok-2 128K */
+        { "mistral",     131072  },   /* mistral-small 128K */
+        { "openrouter",  204800  },   /* claude-3.5-sonnet 200K */
+    };
+
+    if (!p || !p->name || !p->name[0])
+        return 0;
+    for (int i = 0; i < (int)(sizeof WIN / sizeof WIN[0]); ++i)
+        if (!strcmp(WIN[i].name, p->name))
+            return WIN[i].tok;
+    return 0;                      /* custom / demo / 未知 */
+}
