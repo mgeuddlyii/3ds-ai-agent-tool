@@ -22,6 +22,12 @@
 </p>
 
 <p align="center">
+  <img src="docs/media/chat.gif" width="420"
+       alt="streaming reply, table rendered as a real grid, code block with a left bar">
+</p>
+
+
+<p align="center">
   <b>设计 acrac</b> · <b>制作 DeepSeek V4.1-Flash</b>
 </p>
 

@@ -22,6 +22,12 @@ fully playable with buttons — touch only where it makes sense.
 </p>
 
 <p align="center">
+  <img src="docs/media/chat.gif" width="420"
+       alt="streaming reply, table rendered as a real grid, code block with a left bar">
+</p>
+
+
+<p align="center">
   <b>Design by acrac</b> · <b>Built by DeepSeek V4.1-Flash</b>
 </p>
 
