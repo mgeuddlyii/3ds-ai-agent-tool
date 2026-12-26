@@ -10,6 +10,7 @@
 
 #include <3ds.h>
 #include <curl/curl.h>
+#include <curl/multi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -226,18 +227,84 @@ typedef struct {
     char   location[1024];
 } XferCtx;
 
-/* curl 的 progress 回调：**没有数据时也会被调**，这是整条链上
- * 唯一能在"等首字节"那几十秒里周期执行的位置（见 HxReq.on_tick）。
- * 返回非 0 = 中止传输。 */
-static int on_progress(void *u, curl_off_t dt, curl_off_t dn,
-                       curl_off_t ut, curl_off_t un)
+/* ---- 带心跳的 perform：multi 接口 + 20ms 短轮询（2026-12-18）----
+ *
+ * 为什么不直接用 curl_easy_perform：它把等待包在肚子里，外面只剩
+ * XFERINFOFUNCTION 一个钩子，而那个钩子在"没数据"的时段**最慢约一秒
+ * 才喊一次**（curl 文档原话：during slow periods … can slow down to
+ * about one call per second；作者在邮件列表里也是这么答的）。
+ * 而请求期间界面的一切活气都挂在这个心跳上：B 叫停、推摇杆滚上屏、
+ * 十字键切下屏、占位气泡的秒表 —— 一秒一次的采样有两个毛病：
+ *   · 按一下十字键（~100ms）多半正好落在两次采样之间 → 「按了没反应」；
+ *   · 摇杆滚一格要等一秒才动一次，滚起来一跳一跳。
+ *
+ * 换成 multi 接口之后"等多久"由我们自己定：curl_multi_poll 最多睡 20ms
+ * 就回来，每轮顺手调一次 xc->tick。心跳从 ~1Hz 变成 ~50Hz，跟主循环的
+ * 60fps 一个量级，手感就一致了。
+ *
+ * 心跳的**唯一**来源也改成这里 —— 不再挂 XFERINFOFUNCTION（两边都挂的话
+ * 同一个按键事件会被消费两次：第二次 hidScanInput 拿到的 down 是 0，
+ * 虽无害，但没必要为它留一条双份的路径）。
+ *
+ * 没设 on_tick 的请求仍走 curl_easy_perform：那条路久经考验，
+ * 没理由让它们也绕一圈 multi。 */
+static CURLcode perform_with_tick(CURL *e, XferCtx *xc)
 {
-    XferCtx *xc = (XferCtx *)u;
-    (void)dt; (void)dn; (void)ut; (void)un;
+    CURLM    *m;
+    CURLcode  rc = CURLE_OK;
+    int       running = 0;
+    bool      done = false;
 
     if (!xc || !xc->tick)
-        return 0;
-    return xc->tick(xc->user) ? 0 : 1;
+        return curl_easy_perform(e);
+    m = curl_multi_init();
+    if (!m)
+        return curl_easy_perform(e);
+    if (curl_multi_add_handle(m, e) != CURLM_OK) {
+        curl_multi_cleanup(m);
+        return curl_easy_perform(e);
+    }
+
+    (void)curl_multi_perform(m, &running);
+
+    while (!done) {
+        CURLMsg *msg;
+        int      q = 0;
+
+        /* 结果要自己从队列里取：running 变 0 只说明"跑完了"，
+         * 成没成得看 CURLMSG_DONE 里的 result。 */
+        while ((msg = curl_multi_info_read(m, &q)) != NULL) {
+            if (msg->msg == CURLMSG_DONE) {
+                rc   = msg->data.result;
+                done = true;
+            }
+        }
+        if (done)
+            break;
+
+        if (!running) {
+            /* 跑完了却没给 DONE 消息（不该发生）。宁可报错，也绝不在
+             * 这里空转 —— while(!done) 会变成死循环，屏上就是"卡死"。 */
+            rc = CURLE_GOT_NOTHING;
+            break;
+        }
+
+        /* 心跳。返回 false = 用户叫停（按 B）—— 和 easy 接口下
+         * 进度回调返回 1 的语义一样：CURLE_ABORTED_BY_CALLBACK。 */
+        if (!xc->tick(xc->user)) {
+            rc = CURLE_ABORTED_BY_CALLBACK;
+            break;
+        }
+
+        /* 最多睡 20ms：有事件（数据到了 / 连接就绪）立刻醒，
+         * 没事件也不至于睡满一秒才轮得到下一轮心跳。 */
+        (void)curl_multi_poll(m, NULL, 0, 20, NULL);
+        (void)curl_multi_perform(m, &running);
+    }
+
+    curl_multi_remove_handle(m, e);
+    curl_multi_cleanup(m);
+    return rc;
 }
 
 static size_t on_header(char *ptr, size_t sz, size_t nm, void *u)
@@ -547,15 +614,18 @@ long hx_perform(const HxReq *req, HxSink on_body_fn, void *user,
          * 8s 够 3DS 走完一次 WiFi+DNS+TCP+TLS1.2 握手，
          * 超了就直接告诉用户"没连上"，别让他干等满 12s。 */
         curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, 8L);
+        /* 低速中止见 httpx.h 的字段说明；不复用 handle 时也要显式写 0，
+         * 否则池里带过旧值的 handle 会继续按上一条请求的阈值判定。 */
+        curl_easy_setopt(e, CURLOPT_LOW_SPEED_LIMIT,
+                         req->low_speed_bytes > 0 ? req->low_speed_bytes : 0L);
+        curl_easy_setopt(e, CURLOPT_LOW_SPEED_TIME,
+                         req->low_speed_s > 0 ? req->low_speed_s : 0L);
         curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_body);
         curl_easy_setopt(e, CURLOPT_WRITEDATA, &xc);
         /* 心跳：有它才谈得上"请求期间的界面还活着"。
-         * NOPROGRESS 默认是 1（curl 会主动跳过这个回调），必须显式关掉。 */
-        if (xc.tick) {
-            curl_easy_setopt(e, CURLOPT_NOPROGRESS, 0L);
-            curl_easy_setopt(e, CURLOPT_XFERINFOFUNCTION, on_progress);
-            curl_easy_setopt(e, CURLOPT_XFERINFODATA, &xc);
-        }
+         * ★ 2026-12-18：心跳**不再挂 curl 的进度回调**了 —— 那一路在
+         *   没数据时最慢一秒才喊一次（见 perform_with_tick 的注释）。
+         *   现在由 perform_with_tick 的 20ms 轮询直接调 xc.tick。 */
         /* 接收缓冲：只给调用方指定了才设。分寸见 httpx.h 的说明 ——
          * 大缓冲摊薄系统调用（默认 16 KB 意味着每 16 KB 一次 write 系统调用），
          * 小缓冲省内存。所以这个值归调用方按型号定，不在这里写死一个"快"的。 */
@@ -625,7 +695,7 @@ long hx_perform(const HxReq *req, HxSink on_body_fn, void *user,
             curl_easy_setopt(e, CURLOPT_HTTPGET, 1L);
         }
 
-        rc = curl_easy_perform(e);
+        rc = perform_with_tick(e, &xc);
         if (rc == CURLE_OK) {
             curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &http_code);
             curl_easy_getinfo(e, CURLINFO_NAMELOOKUP_TIME, &g_t_dns);

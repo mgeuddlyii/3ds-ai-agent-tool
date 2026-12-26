@@ -102,7 +102,7 @@ def main():
                "ui.theme", "ui.fontsize", "ui.depth", "sec.level",
                "cfg.set", "sys.info", "file.list", "file.read",
                "font.install", "model.install",
-               "file.delete", "file.rename", "key.remove", "key.switch",
+               "file.delete", "file.rename", "file.mkdir", "key.remove", "key.switch",
                "trash.purge", "svc.set", "file.fetch", "ask"]
     for a in ACTIONS:
         # 判据是"至少出现 2 次"（一次在合法动作名列表、一次在链路/决策树），
@@ -504,7 +504,15 @@ def main():
         #   就会逼着人往文档里写一个假的 28 KB。文档里现在不写具体数字，
         #   只说"以 AGENTDOC_MAX 为准"，所以这一项直接去掉。
         m_hdr = re.search(r"char\s+hdr\[(\d+)\]", act_c)
-        nums = ["512", "32 MB", "60"]
+        # ★ 2026-12-18：写入上限/文件名上限**从源码现读** —— 原来这里写死
+        #   "512"，源码把 ACT_TEXT_MAX 抬到 8192 之后它就会逼着文档写回
+        #   那个假数字（同上面 hdr 那条教训）。行动范围：ACT_TEXT_MAX /
+        #   ACT_NAME_MAX 两个宏是设备端硬上限的唯一来源。
+        _ah = get_text(ACTIONS_H)
+        def _mac(name, dflt):
+            m = re.search(r"#define\s+%s\s+(\d+)" % name, _ah)
+            return m.group(1) if m else dflt
+        nums = [_mac("ACT_TEXT_MAX", "512"), "32 MB", _mac("ACT_NAME_MAX", "60")]
         if m_hdr:
             nums.append(m_hdr.group(1))
         for num in nums:

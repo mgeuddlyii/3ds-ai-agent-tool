@@ -32,10 +32,15 @@
 
 #include "locale.h"     /* LOC_TID_MAX —— ActionReq 要按它开字段 */
 
-/* 文件名与内容的上限。内容 512 字节是刻意的：
- * 一次动作写太多，人就没法在确认框里核对它到底写了什么。 */
+/* 文件名与内容的上限。
+ *
+ * ★ 2026-12-18：内容 512 → 8192。512 字节是"写个备忘"的量级，
+ *   用户要的是"让它写个 HTML 小程序"—— 一个再简单的 HTML 也上千字节，
+ *   512 的结果就是 AI 只能写 TXT 短句（用户的投诉原话）。
+ *   核对那件事不靠"内容短"来保证：确认屏照旧把正文原样摆出来
+ *   （只显示得下的部分，见 sc_confirm.c 的预览框），该按的 A 一下不少。 */
 #define ACT_NAME_MAX 60
-#define ACT_TEXT_MAX 512
+#define ACT_TEXT_MAX 8192
 
 typedef enum {
     ACT_NONE = 0,        /* 这条回复里没有任何动作 */
@@ -127,6 +132,14 @@ typedef enum {
 
     ACT_ASK,
 
+    /* ★ 2026-12-20：建文件夹。
+     * 用户让 AI「建一个文件夹」时它只能回「动作里没有建目录这一项」——
+     * file.* 确实没有建目录的动作（file.write 只在给绝对路径时顺手补父目录，
+     * 而且那不是显式动作）。补上这个显式动作：
+     *   name= 裸文件夹名 → out/ 沙箱；sdmc:/ 绝对路径 → L4/L5（L4 多确认一次，≤L3 拒），
+     *   与 file.write / file.delete 同一套等级口径。 */
+    ACT_FILE_MKDIR,
+
     ACT_COUNT,
 } ActionId;
 
@@ -164,6 +177,20 @@ typedef struct {
 
 const char *actions_dir(void);     /* sdmc:/3ds/aiconsole/out —— 文件只能落这儿 */
 const char *actions_log(void);     /* sdmc:/3ds/aiconsole/action.log */
+
+/* 最近一次成功写出去的文件（完整路径；没有则 NULL）。
+ * ★ 2026-12-18：给「浏览」格自动打开 AI 刚做出来的 HTML 用 ——
+ *   file.write 允许写 sdmc:/ 绝对路径（L4/L5），那份不在 out/ 目录扫描里。 */
+void actions_mark_written(const char *path);
+const char *actions_last_write(void);
+
+/* 最近一次写出去的 HTML（.html/.htm）。★ 记在 out/.last_html 里，重启还在。
+ *
+ * 为什么不靠文件的修改时间排"最新"：3DS 的 sdmc 文件系统不提供 mtime
+ * （devkitARM 的 stat 里 st_mtime 恒为 0 —— 模拟器实测如此），只能在自己
+ * 写出去的那一刻记一笔。写入口只有两处，都汇到 actions_mark_written()：
+ * file.write 成功、代码围栏落盘（codebox_extract）。 */
+const char *actions_last_html(void);
 
 /* --------------------------------------------------------------------------
  * 设置类动作：**只校验，不落盘**

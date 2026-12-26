@@ -97,9 +97,12 @@ const char *w_accent_name(int idx);
  * ----------------------------------------------------------------------- */
 
 #define W_TOP_HEADER_H   22
-#define W_FOOTER_H       40
+/* ★ 2026-12-18：页脚从两行压成一行（40 -> 22）。
+ *   原来第一行写状态、第二行写「点环看上下文用量」，对话时等于白占一条；
+ *   用户要求并成一排，把省下的 18px 全给阅读区（内容区 200 -> 218）。 */
+#define W_FOOTER_H       22
 #define W_TOP_CONTENT_Y  26
-#define W_TOP_CONTENT_B  (R_TOP_H - W_FOOTER_H)      /* 200 */
+#define W_TOP_CONTENT_B  (R_TOP_H - W_FOOTER_H)      /* 218 */
 #define W_TOP_MARGIN     8
 #define W_TOP_USABLE     (R_TOP_W - W_TOP_MARGIN * 2) /* 384 */
 

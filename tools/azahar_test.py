@@ -604,7 +604,10 @@ wait 60
 key SELECT
 wait 3
 shot 3_round2_qp
-# 已经在键盘格里（上一轮切过来的），直接 Y 发送。
+# ★ 2026-12-27：发完一轮后输入法收起、回到「选项」格（旧键盘页已删）。
+#   第二轮：SELECT 填短语（就在选项格）→ Y 展开输入法 → 再 Y 发送。
+key Y
+wait 4
 key Y
 wait 60
 shot 4_final
@@ -1094,16 +1097,15 @@ shot 2_confirm
 key A
 wait 40
 shot 3_back
-# ⚠️ 回到对话屏时是**重新 enter**（chat_enter 把 g_tab 归零），
-#   所以这里不能直接 SELECT —— 第 0 格没有输入框，短语填进去了也看不见，
-#   下屏一个字都不会变（第一版就栽在这，断言报"填了短语却没变"）。
-#   先 RIGHT 切回键盘格，让输入框重新出现在屏上。
-key RIGHT
-wait 4
+# ⚠️ 回到对话屏时是**重新 enter**（chat_enter 把 g_tab 归零）→ 在「选项」格。
+# ★ 2026-12-27：键盘格 = 直接展开输入法（旧键盘页已删）。
+#   顺序：SELECT 填短语 → Y 展开输入法（顶框里看得见字，4_filled）→ 再 Y 发送。
 key SELECT
 wait 6
+key Y
+wait 6
 shot 4_filled
-# 已经在键盘格里了，直接 Y 发第二轮。
+# 输入法里的 Y = 发送第二轮。
 key Y
 wait 90
 shot 5_round2
@@ -2046,6 +2048,38 @@ shot 6_after
 quit
 """
 
+# 输入法改版（2026-12-26）：顶部内容框 / 切换英文 / 退格删字 / 点框移动光标。
+# 坐标按 sc_dock.c 的几何：
+#   底栏 [输入法](10..100,192..226) 中心 (55,209)；[退格](150..192,192..226) 中心 (171,209)
+#   字母 row0 x0=11 步长 30：h=col5 中心 175、i=col7 中心 235，y=64..90 中心 77
+#   字母 row1 x0=26 步长 30：a=col0 中心 40，y=94..120 中心 107
+#   内容框 (8,2,304,36)：点左端 (16,12) → 光标到最前
+SCRIPT_IE = """\
+wait 20
+key A
+wait 8
+key Y
+wait 8
+shot 1_ime_zh
+touch 55 209
+wait 4
+shot 2_ime_en
+touch 175 77
+wait 3
+touch 235 77
+wait 4
+shot 3_en_hi
+touch 171 209
+wait 4
+shot 4_del
+touch 16 12
+wait 4
+touch 40 107
+wait 4
+shot 5_cursor
+quit
+"""
+
 # Function Call 实弹（2026-10-27）：用输入法打一句"写文件"，发给真 DeepSeek，
 # 看它会不会按 AGENT.md 的协议吐出动作，然后确认屏按 A 允许、文件真的落盘。
 # 判据看 sandbox out/ 里有没有 note.txt —— 屏上好看不算数。
@@ -2121,6 +2155,70 @@ quit
 """
 
 
+# 浏览格自动打开最新 HTML（2026-12-18 用户要求）。
+# 夹具在 out/ 里摆两份：br_game.html（较新）+ br_old.html（mtime 早一小时）。
+# 从主页进对话（与 SCRIPT_O 同一条路）→ ←/→ 切四格到「浏览」→ 截一张；
+# 进格的那一刻应自动打开 br_game.html（不经过「文件」格、不按 A）。
+# 再 ↓/↑ 滚一下折行后的页面，证明宽于屏幕的中文段落被折行而不是被截掉。
+SCRIPT_BR = """\
+wait 20
+key A
+wait 8
+key RIGHT
+wait 5
+key RIGHT
+wait 5
+key RIGHT
+wait 5
+key RIGHT
+wait 8
+shot 1_browse_auto
+key DOWN
+wait 5
+shot 2_browse_scrolled
+key UP
+wait 5
+quit
+"""
+
+
+
+# HTML 代码框 + 「运行」按钮（2026-12-20 用户要求）。
+# 夹具在 chat_p0.json 里放一条带 [[ACT:file.write name=hc_page.html]] 的历史：
+# 进对话屏恢复历史 → 剥掉动作标记、生成带「▶ 运行」的代码框消息；
+# 点下屏页眉的「运行」（坐标按 chat_run_btn_rect：右对齐 310、约 70 宽）→
+# 下屏切到「浏览」格并打开这份页面。
+SCRIPT_HC = """\
+wait 20
+key A
+wait 12
+shot 1_card
+touch 272 12
+wait 10
+shot 2_browse
+quit
+"""
+
+# L5 自动执行（2026-12-20 用户要求：「L5 级应该是完全不需要确认的呀」）。
+# 与 O 趟同一套夹具（离线演示 + 动作短语），只是把安全等级调到 5：
+# 发出去后动作**不再弹确认屏**，直接执行并自动续下一轮。
+SCRIPT_LV = """\
+wait 20
+key A
+wait 8
+key SELECT
+wait 3
+key RIGHT
+wait 4
+key Y
+wait 500
+shot 1_l5_auto
+wait 100
+shot 2_l5_after
+quit
+"""
+
+
 
 # 下载（2026-10-30）：AI 给一个 URL → 确认屏 → 真的落到 pkgs/。
 # 目标用自家 OSS 的 manifest.json（几百字节、外网可达），不依赖第三方站点。
@@ -2135,18 +2233,16 @@ wait 4
 key Y
 wait 400
 shot 1_confirm
-key RIGHT
+# 2026-12-04 起确认屏默认焦点就是「允许」，不用再按 RIGHT（按了反而移到拒绝）
 wait 20
 key A
 # 下载要真的出网（DNS + TLS 握手 + 传输）。777 字节在真机上很快，
 # 但模拟器里一次往返就可能几秒 —— wait 90(≈1.5s) 不够，截到的是"还在确认屏"。
 wait 300
 shot 2_downloaded
-# 执行完确认屏**停在结果页等 B**（O 趟也是这么回去的，不是自动弹回）。
-# 断言要求 end_screen=SCREEN_CHAT，所以这里必须按一下 B。
-key B
-wait 10
-shot 3_back
+# ★ 2026-12-20：确认屏执行完**自己退回对话屏**（CFM_AUTO_BACK_FRAMES=120 帧），
+#   这里原来还按了一下 B —— 那一下落在对话屏上，直接把对话关了回到主界面，
+#   于是断言 end_screen=SCREEN_CHAT 永远红。不再按 B。
 quit
 """
 
@@ -2265,12 +2361,27 @@ PASSES = {
                title="下载并安装 · install=1 串联（真产物 5.4MB）"),
     "FT": dict(script=SCRIPT_FT, shots=2,
                title="下载文件 · file.fetch 解析 + 确认 + 落到 pkgs/"),
+    # ★ 2026-12-20 新增：下载并安装 .cia（ROM 主线，走到 am 安装为止）
+    "FC": dict(script=SCRIPT_FT, shots=2,
+               title="下载并安装 .cia · ROM 主线（真产物 4.4MB）"),
     "CC": dict(script=SCRIPT_CC, shots=2,
                title="复制代码 · 选项第 5 行 + A 填进输入框"),
     "AS": dict(script=SCRIPT_AS, shots=3,
                title="AI 提问 · 下屏自动切选项页并填回输入框"),
     "IM": dict(script=SCRIPT_IM, shots=6,
                title="输入法 · 拼音出候选 / A 上屏 / 空格"),
+    # ★ 2026-12-26：输入法改版 —— 顶部内容框 / 底栏切换输入法 / 退格删字 / 点框移光标
+    "IE": dict(script=SCRIPT_IE, shots=5,
+               title="输入法改版 · 内容框+光标 / 切英文 / 退格删字"),
+    # ★ 2026-12-18 新增：切进「浏览」格时自动打开 out/ 里最新的 HTML。
+    "BR": dict(script=SCRIPT_BR, shots=2,
+               title="浏览格 · 自动打开最新 HTML + 折行显示（离线）"),
+    # ★ 2026-12-20 新增：HTML 代码框 + 下屏「运行」按钮（离线）
+    "HC": dict(script=SCRIPT_HC, shots=2,
+               title="HTML 代码框 · 恢复历史成代码框 + 点运行跳浏览"),
+    # ★ 2026-12-20 新增：L5 下动作自动执行、不弹确认屏（离线演示）
+    "LV": dict(script=SCRIPT_LV, shots=2,
+               title="L5 自动执行 · 动作不弹确认屏 + 自动续跑"),
     "DA": dict(script=_da_script(), shots=8,
                title="添加 API · 自绘键盘填模型/Key 并保存（DeepSeek V3）"),
     "PD": dict(script=SCRIPT_PD, shots=5,
@@ -2731,10 +2842,57 @@ def run_pass(tag, spec, ctx):
             if os.path.isfile(f):
                 os.remove(f)
         print("FT 趟：夹具就位（provider=demo + 短语\"帮我下载那个文件\"）")
+    if tag == "FC":
+        # 2026-12-20 新：下载并安装 .cia（ROM 主线）。短语里带「游戏」→ demo 给
+        # .cia 的 install=1 动作（OSS 上的 stable AIConsole.cia，约 4.4MB）。
+        stage_demo(roots)
+        for r in roots:
+            p = os.path.join(r, *PHRASES_REL.split("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("帮我下载并安装那个游戏\n")
+        print("FC 趟：夹具就位（provider=demo + 短语含「游戏」→ .cia install=1）")
     if tag == "CC":
         stage_demo(roots)
         stage_phrases_cc(roots)
         print("CC 趟：夹具已就位（provider=demo + 提问短语含\"代码\"）")
+    if tag == "IE":
+        backup_config(roots)
+        stage_demo(roots)
+        stage_ready_config(roots)
+        print("IE 趟：夹具已就位（provider=demo + ready config）")
+    if tag == "BR":
+        # 本趟不发送、不联网：只要 provider=demo + 已过引导的配置，
+        # 让 `key A` 走默认焦点进对话屏（与 O 趟的第一步同源）。
+        # 配置会被 stage_ready_config 补字段，先备份，跑完还原。
+        backup_config(roots)
+        stage_demo(roots)
+        stage_ready_config(roots)
+        stage_browse_html(roots)
+        print("BR 趟：夹具已就位（out/ 里 br_game.html 较新 / br_old.html 较旧）")
+    if tag == "HC":
+        stage_html_card_history(roots)
+        print("HC 趟：夹具已就位（chat_p0.json 里一条带 file.write HTML 的回复）")
+    if tag == "LV":
+        backup_config(roots)
+        stage_demo(roots)
+        stage_ready_config(roots)
+        stage_phrases_o(roots)
+        for r in roots:
+            cp = os.path.join(r, CONFIG_REL)
+            try:
+                with open(cp, "r", encoding="utf-8") as fh:
+                    d = json.load(fh)
+            except Exception:                                      # noqa: BLE001
+                d = {}
+            sec = d.setdefault("security", {})
+            sec["current_level"] = 5
+            sec["persist_level"] = True     # 否则 config_clamp 启动时回落 L0
+            with open(cp, "w", encoding="utf-8") as fh:
+                json.dump(d, fh, ensure_ascii=False, indent=2)
+            retire(os.path.join(r, *AGENT_FILE.split("/")))
+            retire(os.path.join(r, *ACTION_LOG.split("/")))
+        print("LV 趟：夹具已就位（provider=demo + 动作短语 + security.current_level=5）")
     if tag == "AS":
         stage_demo(roots)          # 离线演示：不花 API 额度
         stage_phrases_as(roots)    # 短语只留一条"问我"
@@ -2867,6 +3025,10 @@ def run_pass(tag, spec, ctx):
         restore_keystore()
     if tag == "N":
         restore_keystore()
+    if tag == "BR":
+        restore_keystore()
+    if tag == "LV":
+        restore_keystore()
     if tag == "O":
         restore_keystore()
     if tag == "2":
@@ -2882,6 +3044,32 @@ def run_pass(tag, spec, ctx):
         ks_p = newest(roots, KS_REL)
         i_ks_after = read_text(ks_p) if ks_p else ""
         restore_keystore()
+
+    if tag == "LV":
+        # 夹具产物（agent_demo.txt / 审计流水）与配置都还给用户。
+        restore_config()
+        for r in roots:
+            retire(os.path.join(r, *AGENT_FILE.split("/")))
+            retire(os.path.join(r, *ACTION_LOG.split("/")))
+    if tag == "HC":
+        for r in roots:
+            retire(os.path.join(r, *CHATLOG_REL.split("/")))
+            retire(os.path.join(r, "3ds", "aiconsole", "out", "hc_page.html"))
+    if tag == "BR":
+        # 夹具产物（out/ 里那两份 html、.last_html 记录）与配置都还给用户。
+        restore_config()
+        for r in roots:
+            d = os.path.join(r, "3ds", "aiconsole", "out")
+            retire(os.path.join(d, "br_game.html"))
+            retire(os.path.join(d, "br_old.html"))
+            prec = os.path.join(d, ".last_html")
+            existed, data = BR_LAST_BACKUP.get(r, (False, b""))
+            if existed:
+                with open(prec, "wb") as fh:
+                    fh.write(data)
+            elif os.path.isfile(prec):
+                retire(prec)
+        BR_LAST_BACKUP.clear()
 
     # K 趟：先把配置读出来当断言证据，再还原 —— 顺序不能反，
     # 还原之后就读不到"这次跑出来的主题是 dark"了。
@@ -4405,6 +4593,39 @@ def assertions(res):
         expect(kv(res["status"], "end_screen") == "SCREEN_CHAT",
                "end_screen = SCREEN_CHAT（下载完回到对话屏）", problems)
 
+    elif tag == "FC":
+        print("-- 断言 FC：下载并安装 .cia（ROM 主线）--")
+        st = res["status"]
+        # 判据一：动作真的跑了，并且**下载完成**（结果里有真实字节数的
+        # 「已下载 N 字节」/「已装好」）。模拟器的 AM 是假实现（见 pkg_cia.c
+        # 顶部注释），所以成功与否不在这里赌，只认"走到了 .cia 安装分支"。
+        ok_line = [l for l in st.splitlines()
+                   if l.startswith("action: ") and ("已下载" in l or "已装好" in l
+                                                    or "并装好" in l)]
+        if ok_line:
+            print("   执行：" + ok_line[-1])
+        expect(bool(ok_line),
+               "动作结果里有『已下载 N 字节』或『已装好』（证明下完并进了 .cia 分支）",
+               problems)
+        # 判据二：不能是后缀预检拒掉（那说明 demo 给的地址没走 .cia 分支）
+        expect("install=1 只认" not in st,
+               "不是被后缀预检拦下的（url 文件名确实是 .cia）", problems)
+        # 判据三：留在对话屏
+        expect(kv(st, "end_screen") == "SCREEN_CHAT",
+               "end_screen = SCREEN_CHAT（执行完自动回到对话屏）", problems)
+
+    elif tag == "IE":
+        print("-- 断言 IE：输入法改版（内容框/光标/切英文/退格）--")
+        st = res["status"]
+        expect("ime: mode=EN" in st,
+               "status 有 ime: mode=EN（底栏切到了英文输入法）", problems)
+        expect("ime: del cur=1" in st,
+               "status 有 ime: del cur=1（退格删掉了最后一个字符）", problems)
+        expect("ime: cur=0" in st,
+               "status 有 ime: cur=0（点内容框左端把光标移到最前）", problems)
+        expect(kv(st, "end_screen") == "SCREEN_CHAT",
+               "end_screen = SCREEN_CHAT（没跳屏）", problems)
+
     elif tag == "CC":
         print("-- 断言 CC：代码块复制到输入框（离线演示）--")
         expect(len(res["shots"]) >= 4, "截图数 = %d（2 张 × 顶底）" % len(res["shots"]),
@@ -4419,6 +4640,55 @@ def assertions(res):
                "end_screen = SCREEN_CHAT（复制后仍留在对话屏）", problems)
         expect(res.get("layout_overflow", 0) == 0,
                "layout_overflow = 0（第 5 行把面板撑高了，不能溢出）", problems)
+
+    elif tag == "BR":
+        print("-- 断言 BR：切进「浏览」格自动打开最新 HTML（离线）--")
+        expect(len(res["shots"]) >= 4,
+               "截图数 = %d（2 张 × 顶底）" % len(res["shots"]), problems)
+        st = res["status"]
+        expect(kv(st, "end_screen") == "SCREEN_CHAT",
+               "end_screen = SCREEN_CHAT（切格没有跳屏）", problems)
+        expect("dock: browse auto br_game.html" in st,
+               "status 里有 dock: browse auto br_game.html（自动打开了最新那份）",
+               problems)
+        expect("dock: browse auto br_old.html" not in st,
+               "没有自动打开旧的那份 br_old.html", problems)
+        expect(("chat: dpad(R) -> 4" in st) or ("chat: rail -> 4" in st),
+               "status 记到切到了第 4 格（浏览）", problems)
+        expect(kv(st, "layout_overflow") == "0",
+               "status: layout_overflow = 0（浏览页没有单行文字越界）", problems)
+
+    elif tag == "HC":
+        print("-- 断言 HC：HTML 代码框 + 点「运行」跳下屏「浏览」（恢复历史路径）--")
+        st = res["status"]
+        expect(len(res["shots"]) >= 4,
+               "截图数 = %d（2 张 × 顶底）" % len(res["shots"]), problems)
+        expect("chat: html card hc_page.html" in st,
+               "status 里有 chat: html card hc_page.html（恢复了代码框消息）", problems)
+        expect("chat: run -> hc_page.html" in st,
+               "status 里有 chat: run -> hc_page.html（点到了「运行」按钮）", problems)
+        expect("dock: browse open hc_page.html" in st,
+               "status 里有 dock: browse open hc_page.html（下屏打开了这份页面）", problems)
+        expect(kv(st, "end_screen") == "SCREEN_CHAT",
+               "end_screen = SCREEN_CHAT（点运行不跳屏）", problems)
+        expect(kv(st, "layout_overflow") == "0",
+               "status: layout_overflow = 0（代码框标题/运行徽标没越界）", problems)
+
+    elif tag == "LV":
+        print("-- 断言 LV：L5 下动作自动执行、不弹确认屏 --")
+        st = res["status"]
+        expect(len(res["shots"]) >= 4,
+               "截图数 = %d（2 张 × 顶底）" % len(res["shots"]), problems)
+        expect("confirm: auto-run at L5" in st,
+               "status 里有 confirm: auto-run at L5（走了自动执行分支）", problems)
+        expect("SCREEN_CONFIRM" not in st,
+               "status 里没有 SCREEN_CONFIRM（确认屏根本没推出来）", problems)
+        expect(" ok=1" in st,
+               "status 里有 action ... ok=1（动作真的执行成功了）", problems)
+        expect("auto: continue #1" in st,
+               "status 里有 auto: continue #1（执行完自动续跑下一轮）", problems)
+        expect(kv(st, "end_screen") == "SCREEN_CHAT",
+               "end_screen = SCREEN_CHAT", problems)
 
     elif tag == "AS":
         print("-- 断言 AS：AI 提问 → 下屏选项页（离线演示）--")
@@ -6839,6 +7109,85 @@ def stage_phrases_o(roots):
         with open(p, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# O 趟夹具：只留一条动作演示短语\n")
             fh.write(O_PHRASE + "\n")
+
+
+#: BR 趟夹具：较新那份 HTML。正文故意超过 200 字节（旧 HTML_TEXT_MAX 会把
+#: 句子静静截在半路），并且够长到必须折行 —— 两件事都由截图与 status 见证。
+BR_HTML_NEW = (
+    "<!doctype html><html><head><title>小游戏</title></head><body>"
+    "<h1>打砖块小游戏</h1>"
+    "<p>" + "这是一段用来验证折行的长正文，" * 8 + "（完）</p>"
+    "<p>按 A 开始游戏，按 B 退出。</p>"
+    "</body></html>"
+)
+BR_HTML_OLD = ("<!doctype html><html><body><h1>旧文件</h1>"
+               "<p>这一份是旧的那份，不该被自动打开。</p></body></html>")
+
+
+#: BR 趟动过 out/.last_html 的备份（夹具模拟"AI 刚写完 br_game.html"）。
+BR_LAST_BACKUP = {}
+
+
+#: HC 趟夹具：历史上的一条 file.write HTML（重启恢复后应变成代码框）。
+HC_PAGE = ("<!doctype html><html><body><h1>你好</h1>"
+           "<p>这是代码框测试页面。</p></body></html>")
+
+
+def stage_html_card_history(roots):
+    """HC 趟夹具：往当前任务（p0）的历史里放"用户问 + AI 带动作的回复"。
+
+    为什么不真的让模型发一遍：本趟验的是**恢复路径**（hist_cb 剥动作标记、
+    重建代码框消息）和「运行」按钮的点击 —— 用夹具直接把"历史里躺着一份
+    带 [[ACT:file.write ...]] 的回复"这个状态摆出来，最省也最稳。
+    """
+    _clear_chat_slots(roots)
+    raw = ("我写一个小页面给你。\n\n"
+           "[[ACT:file.write name=hc_page.html]]" + HC_PAGE + "[[/ACT]]")
+    for r in roots:
+        p = os.path.join(r, *CHATLOG_REL.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({"mine": 1, "text": "帮我写个小网页"},
+                                ensure_ascii=False) + "\n")
+            fh.write(json.dumps({"mine": 0, "text": raw},
+                                ensure_ascii=False) + "\n")
+        # 页面文件本身也要在（「运行」打开的是真实文件，不是历史文本）
+        d = os.path.join(r, "3ds", "aiconsole", "out")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "hc_page.html"), "w",
+                  encoding="utf-8", newline="\n") as fh:
+            fh.write(HC_PAGE)
+
+
+def stage_browse_html(roots):
+    """BR 趟夹具：out/ 里放 br_game.html（新）与 br_old.html（旧）+ .last_html 记录。
+
+    为什么必须有 .last_html：3DS 的 sdmc 不提供文件修改时间（stat 的 st_mtime
+    恒为 0，模拟器实测），app 判断"最近写出的 HTML"靠的是写出去那一刻记在
+    out/.last_html 里的路径（actions_last_html）。这里写的就是 actions 会写的
+    那个格式（sdmc:/ 开头的虚拟路径）。
+    另外放一份更旧的 br_old.html：如果自动打开"挑错了"（比如随手拿了目录
+    第一项），屏上看到的是旧文件 —— 名字印在「浏览」页眉，一眼能分出来。
+    """
+    for r in roots:
+        d = os.path.join(r, "3ds", "aiconsole", "out")
+        os.makedirs(d, exist_ok=True)
+        pn = os.path.join(d, "br_game.html")
+        po = os.path.join(d, "br_old.html")
+        prec = os.path.join(d, ".last_html")
+        for p in (pn, po):
+            if os.path.isfile(p):
+                retire(p)
+        BR_LAST_BACKUP[r] = (os.path.isfile(prec),
+                             open(prec, "rb").read() if os.path.isfile(prec) else b"")
+        with open(pn, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(BR_HTML_NEW)
+        with open(po, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(BR_HTML_OLD)
+        with open(prec, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("sdmc:/3ds/aiconsole/out/br_game.html")
+        t = time.time()
+        os.utime(po, (t - 3600, t - 3600))
 
 
 def stage_phrases_cc(roots):

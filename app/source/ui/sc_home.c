@@ -156,9 +156,10 @@ enum {
      *   攻略**没删**：ZL 仍直接进 SCREEN_GUIDE，页脚也写着 [ZL] 攻略。 */
     SLOT_APIKEY,
     SLOT_MORE,
+    SLOT_SETTING,        /* 2026-12-27：顶上那个「设置」也要能被十字键选到 */
 };
 static const Rect *g_slots[] = {
-    &HOME_BTN_CHAT, &HOME_BTN_GUIDE, &HOME_BTN_MORE
+    &HOME_BTN_CHAT, &HOME_BTN_GUIDE, &HOME_BTN_MORE, &HOME_BTN_SETTING
 };
 #define HOME_SLOTS_N ((int)(sizeof g_slots / sizeof g_slots[0]))
 /* 每格跳到哪一屏。顺序必须与 g_slots 严格一致 —— 判据里会比这一列。 */
@@ -169,22 +170,13 @@ static const ScreenId g_slot_screen[] = {
      *   用户原话「改回以前那样列出一些知名厂商的 API 填入」——
      *   在列表里选一家，比在录入屏里用左右键循环 16 家要容易得多
      *   （循环既看不到全貌，也不知道后面还有哪些）。 */
-    SCREEN_CHAT, SCREEN_PROVIDERS, SCREEN_MORE
+    SCREEN_CHAT, SCREEN_PROVIDERS, SCREEN_MORE, SCREEN_SETTINGS
 };
 
 /* 每行的格子数：方向键左右怎么走取决于这个（3 列的网格，
  * 左移要跳到上一行末尾，而不是退一格 —— 退一格会在行首"原地不动"，
  * 那是三维游戏的手感，而这里是二维网格）。 */
-#define HOME_COLS 3
-static int slot_row(int i) { return i / HOME_COLS; }
-static int slot_col(int i) { return i % HOME_COLS; }
-static int slot_at(int row, int col)
-{
-    int i = row * HOME_COLS + col;
-    if (row < 0 || i >= HOME_SLOTS_N)
-        return -1;
-    return i;
-}
+/* 2026-12-27：设置进了焦点环之后不再按 3 列网格算；导航按 4 格环形走（见 home_handle） */
 
 static void home_enter(void)
 {
@@ -437,7 +429,8 @@ static void home_render_bottom(void)
     /* 右上角常驻「设置」。**最后画** —— 它压在标题行右侧，
      * 后画才不会被 header 的底色盖掉。 */
     w_button(&HOME_BTN_SETTING, S(S0369),
-             app_touch_on(&HOME_BTN_SETTING) ? W_BTN_PRESSED : 0);
+             (g_focus == SLOT_SETTING ? W_BTN_SELECTED : W_BTN_NORMAL)
+             | (app_touch_on(&HOME_BTN_SETTING) ? W_BTN_PRESSED : 0));
 
 
     /* 「服务目录」：切换豆包/其他 API 的总入口。
@@ -541,22 +534,21 @@ static void home_handle(u32 down, u32 held)
      * "按了没反应"比"跳到 unexpectedly 的格子"好，后者会让用户
      * 在按 A 之后莫名其妙进了另一屏。 */
     {
-        int r = slot_row(g_focus), c = slot_col(g_focus), t;
+        int t = -1;
 
-        /* 3 个槽排成一行，所以**上下与左右同义**
-         * （只认左右的话，用户按上下会以为焦点坏了）。 */
+        /* ★★ 2026-12-27：环 = 开始对话 → 配置 API → 更多 → 设置（4 格，首尾相接）。
+         *   旧版「设置」不在环里（注释原话"不进网格，所以方向键选不到它"），
+         *   真机反馈：十字键选不到顶上那个设置。现在放进环尾，方向键/上下都能到。
+         *   RIGHT×2 仍是「更多」（回归脚本依赖这一点，别改顺序）。 */
         if (down & (KEY_LEFT | KEY_UP))
-            t = slot_at(r, c > 0 ? c - 1 : HOME_COLS - 1);
+            t = (g_focus + HOME_SLOTS_N - 1) % HOME_SLOTS_N;
         else if (down & (KEY_RIGHT | KEY_DOWN))
-            t = slot_at(r, c + 1 < HOME_COLS ? c + 1 : 0);
-        else
-            t = -1;
+            t = (g_focus + 1) % HOME_SLOTS_N;
 
         if (t >= 0) {
             g_focus = t;
-            app_note("home: focus=%d (%d,%d)", t, slot_row(t), slot_col(t));
-            /* 移动焦点时把按键"吃掉"，不再往下走 A/B/X 那些分支 ——
-             * 不 return 的话，一次按键可能既移动又跳屏。 */
+            app_note("home: focus=%d", t);
+            /* 移动焦点时把按键"吃掉"，不再往下走 A/B/X 那些分支 */
             return;
         }
     }

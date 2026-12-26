@@ -31,6 +31,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int g_ok;
 static int g_fail;
@@ -410,6 +412,10 @@ void actprobe_run(void)
             { "file.rename name=a.txt",          false, "没给新名" },
             { "file.rename name=a.txt to=../b",  false, "新名路径穿越" },
             { "file.rename name=a.txt to=.hidden", false, "新名以点开头" },
+            { "file.mkdir name=mydir",           true,  "建文件夹（沙箱裸名）" },
+            { "file.mkdir",                       false, "没给文件夹名" },
+            { "file.mkdir name=../x",             false, "文件夹名路径穿越" },
+            { "file.mkdir name=.trash",           false, "不许建点开头/系统目录" },
             { "key.remove name=old-key",         true,  "Key 条目名合法" },
             { "key.remove name=a/b",             false, "条目名带斜杠" },
             { "key.remove name=../x",            false, "条目名路径穿越" },
@@ -462,6 +468,28 @@ void actprobe_run(void)
                          (int)actions_needs_double_confirm(b));
                 ++g_fail;
             }
+        }
+
+        /* file.mkdir 真执行一遍：建 → 再建（已存在仍算成功）→ 目录真在 → 清掉 */
+        {
+            char        mp[160];
+            struct stat st;
+            bool ok1, ok2, ok3;
+
+            snprintf(mp, sizeof mp, "sdmc:/3ds/aiconsole/out/_mkprobe_%lu",
+                     (unsigned long)osGetTime());
+            ok1 = actfile_mkdir(mp, msg, sizeof msg);
+            ok2 = actfile_mkdir(mp, msg, sizeof msg);
+            ok3 = (stat(mp, &st) == 0 && S_ISDIR(st.st_mode));
+            if (ok1 && ok2 && ok3) {
+                app_note("actprobe: file.mkdir 执行 PASS（建目录/已存在/真落盘）");
+                ++g_ok;
+            } else {
+                app_note("actprobe: file.mkdir 执行 FAIL %d/%d/%d %s",
+                         (int)ok1, (int)ok2, (int)ok3, msg);
+                ++g_fail;
+            }
+            rmdir(mp);
         }
 
         /* 回收站清单：即使空的也必须给出一句话而不是空串 */

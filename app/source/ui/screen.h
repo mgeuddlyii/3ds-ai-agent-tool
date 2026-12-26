@@ -54,5 +54,11 @@ typedef struct Screen {
 
 const Screen *screen_get(ScreenId id);
 
+/* ★ 2026-12-20：L5 下跳过确认屏、直接执行待处理的动作（用户要求：
+ *   「L5 级应该是完全不需要确认的」）。返回 true = 已执行；false = 不能自动
+ *   执行（没有待处理动作 / 白名单外），调用方仍应推确认屏给人看。
+ *   实现在 sc_confirm.c，和确认屏的"允许"走同一个 do_run()，不另写一套。 */
+bool confirm_auto_run(void);
+
 /* 用的时候才知道对不对：返回像样的名字，日志里能直接读。 */
 const char *screen_name(ScreenId id);

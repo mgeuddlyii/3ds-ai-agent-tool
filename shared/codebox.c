@@ -126,6 +126,7 @@ int codebox_extract(const char *text, char *summary, size_t cap)
                     fwrite("\n/* truncated by AIConsole */\n", 1, 29, f);
                 fclose(f);
                 ++n;
+                actions_mark_written(path);   /* 「浏览」格认它：刚落的 HTML 要能直接打开 */
 
                 /* 把文件名记进 summary（只记名字，句子由 UI 层拼 ——
                  * 这个文件在 shared/ 层，不该出现中文字面量）。 */

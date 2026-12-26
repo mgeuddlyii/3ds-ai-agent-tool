@@ -13,6 +13,10 @@ bool actfile_delete(const char *name, char *msg, size_t cap);
 /* 沙箱内改名。目标已存在时拒绝（不覆盖）。 */
 bool actfile_rename(const char *from, const char *to, char *msg, size_t cap);
 
+/* 建文件夹：裸名 → out/<name>；sdmc:/ 绝对路径原样用（等级/路径校验在
+ * actions_check_fileop 里做，这里不重复判等级）。上级缺了会一并建好。 */
+bool actfile_mkdir(const char *name, char *msg, size_t cap);
+
 /* 删掉一把 Key。仓库里只剩一把时拒绝。 */
 bool actkey_remove(const char *name, char *msg, size_t cap);
 

@@ -34,6 +34,17 @@
 /* 一次性准备：读项目表 + 扫沙箱目录。重复调用是安全的（幂等）。 */
 void dockui_init(void);
 
+/* ★ 2026-12-18：切进「浏览」格时调一次 —— 自动打开 out/ 里最新的
+ * .html/.htm（含 file.write 写出去、在 out/ 之外的绝对路径），没有就
+ * 保持现状。用户从「文件」亲手点开的文档在有更新 HTML 之前不会被抢。
+ * 「浏览」格按 Y 也走这条（重读最新）。 */
+void dockui_browse_latest(void);
+
+/* ★ 2026-12-20：打开指定的一份文档（对话页 HTML 代码框上的「运行」按钮用）。
+ * path 是完整 sdmc:/ 路径，name 是页眉上显示的名字；打开即切到「浏览」格并钉住
+ * （有新 HTML 写出来之前不被 dockui_browse_latest 换掉）。 */
+void dockui_browse_open(const char *path, const char *name);
+
 /* 面板名（宿主画滑轨条时用）。越界返回 "?"。 */
 const char *dockui_name(int panel);
 
@@ -100,7 +111,23 @@ void dockui_keys_opt(u32 down);
  * dock 不该知道对话历史，所以只留回调 —— 没注册时整行灰着。 */
 void dockui_opt_set_copy(bool (*has)(void), void (*run)(void));
 
+/* 「选项」面板第 6 行 = 「回到底部」（2026-12-18）。
+ * at_bottom() 为真 → 值列显示「已在最新」，否则「按 A 跳到最新」；
+ * run() 是按下 A / 点一下之后要做的（宿主那边：滚到最新并重新跟随）。
+ * 没注册 → 这一行不可用（opt_avail 假，上下选行会跳过它）。 */
+void dockui_opt_set_jump(bool (*at_bottom)(void), void (*run)(void));
+
 void dockui_ime_open(void);
+
+/* 2026-12-26：输入法改版 —— 顶部常显内容框/光标、底栏切换输入法、大发送。
+ * open_mode 允许宿主指定初始模式（对话页=中文；Key/网址编辑=英文直输）。 */
+#define DOCKUI_IME_MODE_ZH 0
+#define DOCKUI_IME_MODE_EN 1
+void dockui_ime_open_mode(int mode);
+
+/* 用户在输入法底栏切到「系统输入法」时登记。宿主取走（即清）后去调 swkbd。
+ * 只有 g_ime_sendable 的键盘（对话页）会登记；其他宿主永远拿到 false。 */
+bool dockui_ime_take_sysreq(void);
 void dockui_ime_close(void);
 
 /* 键盘里允不允许"直接发送"（Y = 发送 / SELECT = 收起，动作行多一格「发送」）。

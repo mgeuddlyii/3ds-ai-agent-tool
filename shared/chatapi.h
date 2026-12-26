@@ -29,8 +29,15 @@
 
 #include <stdbool.h>
 
-/* 回复上限。2KB 对 3DS 的上屏来说已经是好几屏内容了 */
-#define CHAT_REPLY_MAX 2048
+/* 回复上限。
+ *
+ * ★ 2026-12-18：2048 → 12288。原来 2KB 对"聊天"够用，但 file.write 的内容
+ *   是在**这条回复里**（[[ACT:file.write ...]]正文[[/ACT]]）带过来的 ——
+ *   用户要 AI 写个 HTML 小游戏，2KB 连个头都装不下，reply 被截断 →
+ *   ACT 块不完整 → 解析失败，表现就是"它说做不了/写不出来"。
+ *   配套：ACT_TEXT_MAX 512 → 8192（能写一个完整的单页 HTML）。
+ *   12KB 静态缓冲对这台机器不算事；放静态区（见 sc_chat 的 res）。 */
+#define CHAT_REPLY_MAX 12288
 
 /* 思考内容（reasoning）的上限。
  *
@@ -40,10 +47,15 @@
  * 超了就在尾部收尾并留一个"已截断"的记号 —— 见 chatapi.c 的 append_buf()。
  * **不留记号最坏**：用户会以为模型没想完，或者以为后面那句就是它的结论。
  *
- * ★ 这个值也是 sc_chat.c 里 `Msg.think[]` 的大小：每条消息都带一份，
+ * ★ 2026-12-27 起 sc_chat.c 的 Msg.think 已改**堆上动态缓冲**（无上限）；
+ *   这个值只用于 ChatResult.reasoning（非流式兜底）与 chatapi 内的流式镜像。
+ *   原注释：
  *   24 条静态占 24 KB。看着不小，但对这个程序可以忽略（字库就 5 MB），
  *   换来的是"随便点开哪一条的思考都能看"。 */
-#define CHAT_THINK_MAX 1024
+/* ★★ 2026-12-27：1024 太小 —— 开思考后模型动辄思考上千字，
+ *   界面的"思考过程（1023 字）"到顶就不动了（真机实测"到 1023 字之后无法继续"）。
+ *   8192 = 8KB 字节；48 条消息槽 × 8KB 的代价 ~ +330KB BSS（3DS 内存够）。 */
+#define CHAT_THINK_MAX 8192
 
 typedef struct {
     int  http_code;

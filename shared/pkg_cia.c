@@ -12,7 +12,7 @@
  * 而不是复用"删掉 .tmp 就干净了"。混在一起写，只会让两者的护栏互相污染。
  *
  * ── 为什么必须分块写，不能一次性读进内存 ──
- * .cia 可以很大（本机 PKG_CIA_MAX_BYTES 设 512MB，实际游戏常见 1-4GB）。
+ * .cia 可以很大（本机 PKG_CIA_MAX_BYTES 设 3800MB，实际游戏常见几百 MB～3 GB）。
  * 3DS 的 Application 模式只有 64MB 线性堆，一次读进来必然失败。
  * 所以是 fopen → 4KB 块 → svcWriteMemory 到 am 给的句柄。
  *
@@ -39,16 +39,15 @@
 #define CIA_DIR  "sdmc:/3ds/aiconsole/pkgs"
 #define CIA_EXT  ".cia"
 
-/* .cia 可以比 .3dsx 大得多（一个 3DS 游戏常见 1-4GB）。
- * 但这个上限仍然要有一道 —— 它是"卡是不是要满了"的第一道预警。
- * 与 PKG_MAX_BYTES(32MB，给 .3dsx 用) 是**两个不同的数**，别合并：
- * 合并成 32MB 会让正常游戏装不进来，合并成 512MB 则让坏包把卡写穿。 */
-#define PKG_CIA_MAX_BYTES (512 * 1024 * 1024)
+/* ☆ 2026-12-20：上限从 512 MB 提到 3800 MB（定义在 pkg.h，file.fetch 共用）。
+ *   一个正常 ROM（几百 MB～3 GB 多）在旧的 512 MB 上限下**全部**装不进。
+ *   上限本身仍然要有一道 —— 它是"卡是不是要满了"的第一道预警。 */
 
-/* 每次写给 am 的块大小。4KB 是一个权衡：
- * 太小 → 系统调用次数爆炸（1GB 要 26 万次）；
- * 太大 → 要一块大缓冲，而我们的堆在 Application 模式下很紧。 */
-#define CIA_CHUNK 4096
+/* 每次写给 am 的块大小。
+ * ☆ 2026-12-20：4 KB → 64 KB。4 KB 时 1 GB 要 26 万次 FSFILE_Write + FLUSH，
+ *   真机上慢到像死机；64 KB 只要 1.6 万次，静态缓冲 64 KB 在应用内存里
+ *   不算什么（旧 3DS 也有 64 MB）。 */
+#define CIA_CHUNK (64 * 1024)
 
 const char *pkg_cia_src_dir(void) { return CIA_DIR; }
 
@@ -149,7 +148,7 @@ bool pkg_cia_available(void)
 /* 查大小 —— 与 pkg.c 的 pkg_size 同样**故意各留一份**（查的目录/后缀不同）。
  * 确认屏要用它把"这个包多大"画在用户眼前，所以它必须能在**没权限**
  * 的情况下也能工作（只读 stat，不碰 am 服务）。 */
-bool pkg_cia_size(const char *name, int *out_bytes)
+bool pkg_cia_size(const char *name, long long *out_bytes)
 {
     char        p[192];
     struct stat st;
@@ -159,7 +158,7 @@ bool pkg_cia_size(const char *name, int *out_bytes)
     if (stat(p, &st) != 0)
         return false;
     if (out_bytes)
-        *out_bytes = (int)st.st_size;
+        *out_bytes = (long long)st.st_size;
     return true;
 }
 
@@ -179,8 +178,8 @@ PkgState pkg_install_cia(const char *name, const char *want_sha256,
     FILE  *f = NULL;
     Handle h = 0;
     Result r;
-    int    sz = 0;
-    long   sent = 0;
+    long long sz = 0;       /* ☆ 2026-12-20：原来 int —— 3 GB 的 ROM 在 2 GB 处变负数 */
+    u64    sent = 0;        /* 原来是 long（32 位），>2 GB 直接溢出 */
     PkgState st = PKG_OK;
     struct stat stt;
 
@@ -203,13 +202,15 @@ PkgState pkg_install_cia(const char *name, const char *want_sha256,
         snprintf(msg, cap, "在 pkgs/ 里找不到这个 .cia —— 先把它放进去");
         return PKG_ERR_NO_FILE;
     }
-    sz = (int)stt.st_size;
+    sz = (long long)stt.st_size;
     if (sz <= 0) {
         snprintf(msg, cap, "这个包是 0 字节，不像一个程序");
         return PKG_ERR_EMPTY;
     }
-    if (sz > PKG_CIA_MAX_BYTES) {
-        snprintf(msg, cap, "包有 %d 字节，超过 512MB 上限", sz);
+    if (sz > (long long)PKG_CIA_MAX_BYTES) {
+        snprintf(msg, cap, "包有 %lld 字节，超过 %lld MB 上限",
+                 (long long)sz,
+                 (long long)(PKG_CIA_MAX_BYTES / (1024 * 1024)));
         return PKG_ERR_TOO_BIG;
     }
 
@@ -286,26 +287,26 @@ PkgState pkg_install_cia(const char *name, const char *want_sha256,
         if (got == 0)
             break;
 
-        r = FSFILE_Write(h, &written, (u64)sent, g_cia_buf,
+        r = FSFILE_Write(h, &written, sent, g_cia_buf,
                          (u32)got, FS_WRITE_FLUSH);
         if (R_FAILED(r)) {
             st = PKG_ERR_IO;
             /* 报出"写到第几字节"而不是只报错误码：
              * 大包失败时，卡满 / 写保护 / 内容损坏 的概率完全不同，
              * 进度是区分它们最直接的线索。 */
-            snprintf(msg, cap, "写到第 %ld 字节时失败（rc=0x%08lX）",
-                     sent, (unsigned long)r);
+            snprintf(msg, cap, "写到第 %llu 字节时失败（rc=0x%08lX）",
+                     (unsigned long long)sent, (unsigned long)r);
             break;
         }
         if (written == 0) {
             /* 没报错但一个字节没写 —— 继续循环会变成死循环。
              * 宁可在这里停住并说清楚，也不要卡住整台机器。 */
             st = PKG_ERR_IO;
-            snprintf(msg, cap, "写到第 %ld 字节时系统不再接受数据（写入 0 字节）",
-                     sent);
+            snprintf(msg, cap, "写到第 %llu 字节时系统不再接受数据（写入 0 字节）",
+                     (unsigned long long)sent);
             break;
         }
-        sent += (long)written;
+        sent += (u64)written;
     }
 
     fclose(f);
@@ -365,7 +366,7 @@ PkgState pkg_install_cia(const char *name, const char *want_sha256,
     /* 如实说三件事：装了多少字节、出现在哪、以及**下一步要用户自己做什么**。
      * 不许写"已启动" —— 本程序没有 chainload 权限，说得像会启动就是骗人。 */
     snprintf(msg, cap,
-             "已装好 %d 字节的包。回到主菜单就能看到它了"
-             "（本程序不能替你启动它，得你自己点）。", sz);
+             "已装好 %lld 字节的包。回到主菜单就能看到它了"
+             "（本程序不能替你启动它，得你自己点）。", (long long)sz);
     return PKG_OK;
 }

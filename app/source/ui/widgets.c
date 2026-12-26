@@ -328,12 +328,31 @@ void w_top_footer(const char *status, const char *hint)
            w_c(C_SLOT_PANEL));
     r_hline(0, W_TOP_CONTENT_B, R_TOP_W, w_c(C_SLOT_LINE));
 
-    note_overflow(status, W_TOP_USABLE);
-    note_overflow(hint, W_TOP_USABLE);
-    r_text(&(Rect){ W_TOP_MARGIN, W_TOP_CONTENT_B + 2, W_TOP_USABLE, 16, 0 },
-           status ? status : "", w_c(C_SLOT_MUTED));
-    r_text(&(Rect){ W_TOP_MARGIN, W_TOP_CONTENT_B + 20, W_TOP_USABLE, 16, 0 },
-           hint ? hint : "", w_c(C_SLOT_ACC_DK));
+    /* ★ 2026-12-18：两行并成一行 —— 左状态、右提示（右对齐）。
+     *   原来第二行常驻写「点环看上下文用量」，等于白占一条；
+     *   现在同一排里两边各占各的宽度，省下来的高度给阅读区。 */
+    const float x  = (float)W_TOP_MARGIN;
+    const float w  = (float)W_TOP_USABLE;
+    const float y  = (float)W_TOP_CONTENT_B + 2;
+    int         hw = (hint && *hint) ? text_width(hint) : 0;
+
+    note_overflow(status, w);
+    note_overflow(hint, w);
+
+    if (hw > (int)w - 40) {          /* 提示太长就放弃右对齐，别把状态挤没 */
+        hw = 0;
+    }
+    if (status && *status) {
+        float sw = w - (float)hw - (hw ? 8.0f : 0.0f);
+
+        if (sw < 16.0f)
+            sw = 16.0f;
+        r_text(&(Rect){ x, y, sw, 16, 0 }, status, w_c(C_SLOT_MUTED));
+    }
+    if (hw > 0) {
+        r_text(&(Rect){ x + w - (float)hw, y, (float)hw, 16, 0 },
+               hint, w_c(C_SLOT_ACC_DK));
+    }
     r_text_scale_set(_s0);
 }
 void w_bot_header(const char *title)

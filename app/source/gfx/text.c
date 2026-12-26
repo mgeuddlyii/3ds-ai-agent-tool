@@ -206,6 +206,13 @@ int text_line_count(const char *utf8, int max_w)
     return lines;
 }
 
+size_t text_next_line_bytes(const char *utf8, int max_w)
+{
+    if (!utf8 || max_w <= 0)
+        return 0;
+    return first_line_bytes(utf8, max_w);
+}
+
 /* --------------------------------------------------------------------------
  * 绘制
  * ----------------------------------------------------------------------- */

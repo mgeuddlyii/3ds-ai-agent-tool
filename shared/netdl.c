@@ -29,7 +29,10 @@ static size_t sink_cb(const char *data, size_t len, void *user)
 
     if (s->io_err || !s->f)
         return 0;
-    if (s->n + len > s->cap) {
+    /* ★ 2026-12-20：写成 `s->n + len > s->cap` 在 32 位 size_t 上会回绕 ——
+     *   上限提到 GB 级（3.8 GB）后，已收 3.8 GB 再收 4 KB 就可能加出
+     *   一个小于 cap 的数，检查放行、结果把卡写到爆。差值比较不回绕。 */
+    if (len > s->cap - s->n) {
         s->too_big = true;
         return 0;
     }
@@ -85,7 +88,12 @@ bool netdl_fetch(const char *url, const char *dir, const char *name,
 
     memset(&req, 0, sizeof req);
     req.url         = url;
-    req.timeout_s   = 180;      /* 几 MB 的文件别用默认 30s */
+    /* 总超时按上限放宽：早先写死 180 秒，几百 MB 的 ROM 还没下完就被
+     * 掐断（报的只是一个笼统的超时）。按 32 KB/s 的保守速度给足预算，
+     * 真正的"卡住不动"交给下面的低速中止在 90 秒内判掉，不必等总超时。 */
+    req.timeout_s   = 180L + (long)(max_bytes / (32u * 1024u));
+    req.low_speed_bytes = 1024L;    /* 连续 90 秒低于 1 KB/s = 这条连接没救了 */
+    req.low_speed_s     = 90L;
     req.follow      = true;
     req.add_cookies = false;
     req.persist     = false;    /* 一次性大文件，不占连接池 */

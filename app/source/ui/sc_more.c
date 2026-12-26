@@ -21,7 +21,7 @@
 #include "uistr.h"
 #include "widgets.h"
 
-#define MORE_N 7       /* 删掉「内容更新」、加进「软件更新」，总数仍是 7 */
+#define MORE_N 6       /* 2026-12-27：删掉「从电脑取文件」（没做）→ 6 项 */
 
 typedef struct {
     /* ★ 存**编号的枚举值**，不是字符串 "S0888" ——
@@ -73,7 +73,6 @@ static const MoreItem kItems[MORE_N] = {
      *   新的那个藏在一个按键后面" —— 与用户的本意正好相反。
      *   现在：菜单里唯一的更新项就是这个改好版面的屏，R 键仍当快捷键。 */
     { S0618, SCREEN_UPDATE,    0 },   /* 软件更新（程序升级，联网） */
-    { S0372, SCREEN_XFER,      0 },   /* 从电脑取文件 */
     { S0881, SCREEN_PLUGINS,   0 },   /* 插件（S0881 是「插件」的真实编号，别硬猜） */
     /* ★★ 2026-10-23 用户要求删掉「工作台」这一项：「现在没有任何意义了」。
      *
@@ -135,7 +134,7 @@ static void more_enter(void)
 
 static void render_top(void)
 {
-    w_bot_header(S(S0889));
+    w_top_header(S(S0889), NULL);   /* 2026-12-27：顶屏 400 宽，不能用 w_bot_header(320) */
     /* ★ 2026-10-27：w_line → w_wrap。
      *   这句英文 "Less-used entries live here. The home screen keeps only
      *   what you use daily." 有 463px，而上屏可用宽 384px ——

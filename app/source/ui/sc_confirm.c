@@ -295,7 +295,8 @@ static void render_top(void)
     }
 
     if (g_req.id == ACT_PKG_INSTALL) {
-        int  sz = 0;
+        long long sz = 0;       /* .cia 可达 3.8 GB，int 装不下 */
+        int  sz32 = 0;
         bool is_cia;
         size_t nl = strlen(g_req.name);
 
@@ -306,13 +307,14 @@ static void render_top(void)
 
         if (is_cia) {
             if (pkg_cia_size(g_req.name, &sz))
-                snprintf(line, sizeof line, S(S0183), sz, sz / 1048576.0);
+                snprintf(line, sizeof line, S(S0183), sz, (double)sz / 1048576.0);
             else
                 snprintf(line, sizeof line, "%s", S(S0184));
         } else {
-            if (pkg_size(g_req.name, &sz))
-                snprintf(line, sizeof line, S(S0183), sz, sz / 1048576.0);
-            else
+            if (pkg_size(g_req.name, &sz32)) {
+                sz = sz32;
+                snprintf(line, sizeof line, S(S0183), sz, (double)sz / 1048576.0);
+            } else
                 snprintf(line, sizeof line, "%s", S(S0184));
         }
         y = w_kv(x, y, 104, S(S0185), line,
@@ -563,7 +565,8 @@ static void render_top(void)
 
         if (box_h >= 34.0f) {
             Rect  box = { x, y, w, box_h, 0 };
-            char  preview[ACT_TEXT_MAX + 1];
+            /* ★ 2026-12-18：静态 —— ACT_TEXT_MAX 涨到 8KB，别摆栈上 */
+            static char preview[ACT_TEXT_MAX + 1];
 
             snprintf(preview, sizeof preview, "%s", g_req.text);
             /* 最多展示框里放得下的行数：按实际行高算，不拍脑袋给字节数 ——
@@ -790,6 +793,9 @@ static void do_run(void)
                 case ACT_FILE_RENAME:
                     ok = actfile_rename(g_req.name, g_req.to, msg, sizeof msg);
                     break;
+                case ACT_FILE_MKDIR:
+                    ok = actfile_mkdir(g_req.name, msg, sizeof msg);
+                    break;
                 case ACT_KEY_REMOVE:
                     ok = actkey_remove(g_req.name, msg, sizeof msg);
                     break;
@@ -850,6 +856,42 @@ static void do_run(void)
      *   **失败也续**：失败那句话同样是模型需要的信息（它得改写法或换动作），
      *   只在不续的时候留在缓冲里，等于什么都没发生。 */
     app_auto_continue_set(true);
+}
+
+/* ★★ 2026-12-20：L5 下的**自动执行**（用户原话：「我现在已经开 L5 级了，
+ *    为什么还会有任务来确认？L5 级应该是完全不需要确认的呀」）。
+ *
+ *    不改 do_run() 的任何校验：白名单（can_allow）、参数校验、审计、结果回灌
+ *    全都照原样走 —— 只是不再停下来等那一次按键。
+ *    L5 以下照旧推确认屏。未知/白名单外的动作仍不自动执行（返回 false，
+ *    让确认屏把它摆给用户看）。
+ *
+ *    为什么放这里而不是 sc_chat 里直接调 actions_run：
+ *      do_run 里有设置类 / 只读类 / 安装类 / 文件凭据类各自的分支与
+ *      store_result 兜底 —— 重写一份迟早半边漏掉。这里复用同一份代码。 */
+bool confirm_auto_run(void)
+{
+    const ActionReq *req = actions_pending();
+
+    if (!req)
+        return false;
+
+    g_req          = *req;
+    g_have         = true;
+    g_focus        = 1;
+    g_done         = false;
+    g_done_frames  = 0;
+    g_armed        = 0;
+    g_result_stored = false;
+    g_result[0]    = '\0';
+
+    if (!can_allow())
+        return false;               /* 不认识的/不该放行的：交回确认屏 */
+
+    app_note("confirm: auto-run at L%d (%s)", actions_level(),
+             actions_verb(g_req.id));
+    do_run();
+    return true;
 }
 
 static void do_deny(void)

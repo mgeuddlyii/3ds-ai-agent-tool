@@ -13,6 +13,34 @@
 
 ---
 
+## 2026-12-27：0.99.22（真机实测报的 4 个 bug）
+
+| # | 现象 | 状态 |
+|---|---|---|
+| 1 | 「更多」里的「从电脑取文件」没做却留着入口 | ✅ 已删菜单项（`sc_more.c` MORE_N 7→6；SCREEN_XFER 屏代码保留不动，同删「工作台/内容更新」的做法） |
+| 2 | 插件页顶屏蓝色标题条缺一块（只铺 320/400） | ✅ `sc_plugins.c render_top()` 误用 `w_bot_header`（320 宽）→ 改 `w_top_header(..., NULL)`；`sc_dock.c` / `sc_more.c` 顶屏同款误用一并修 |
+| 3 | 主界面十字键选不到顶上「设置」 | ✅ 加进焦点环 `SLOT_SETTING`（环：开始对话→配置 API→更多→设置；RIGHT×2 仍到「更多」，回归脚本依赖） |
+| 4 | 思考时思考文本「飞起来」+ 1023 字后不生成 | ✅ 0.99.23：① `CHAT_THINK_MAX` 1024→8192（思考缓冲顶在 1023 字节）；② 流式正文 `g_live_len+n < REPLY_CHUNK+1`(1024) → `CHAT_AITXT`（**流式正文超 1023 字节后增量全丢=真·无法继续**）；③ think_display 改尾部窗口(360B)+只在真追加时 reanchor（块高恒定，不再被思考流顶得往上飞）；④ 收起思考块补 text_changed+reanchor |
+
+- 版本 0.99.22 / code 121；`app/AIConsole.3dsx` 7795680、`AIConsole.cia` 5551040（已拷 release/）。
+- 包：`dist/AIConsole-0.99.22-pack.zip`（make_pack 校验 + 解包复核 OK）。
+- 回归：新增 IE 趟 PASS；IM / DA / 3 PASS；7 仍 FAIL（摇杆滚上屏，改动前就在失败名单里）。
+- **0.99.24（思考无上限）**：`Msg.think` 改动态指针（`think_cap/think_len`，初始 4096 翻倍 realloc，OOM 只报一次 `think: OOM`）；满员淘汰先 `msg_think_clear(0)`；`chat_reload_project` 清零前逐条 free；收尾 `res.reasoning` 仅在 `think_len==0` 时兜底。`CHAT_THINK_MAX`（chatapi.h）仍为 8192，仅作单次 reasoning 缓冲上限。构建 3dsx 7796288 / cia 5551552，`dist/AIConsole-0.99.24-pack.zip` OK。
+- **0.99.24 真机推送**：经 ftpd（192.168.100.105:5000）推 `/3ds/AIConsole.3dsx` 与 `/AIConsole.cia`，`ftp_push.py` 回读长度双一致。链路延迟高（ping ~656ms），整包约 4 分钟。
+
+## 2026-12-27 第二轮：0.99.25（code 124）——「键盘格」删旧页 + 思考改浮层
+
+| # | 现象 | 状态 |
+|---|---|---|
+| 1 | 既有旧「键盘」面板页（拼音/英文键盘/清空/送到对话），又有新输入法页 = 两个入口 | ✅ 滑轨「键盘」格（g_tab==1）与 Y 键都直接 `chat_ime_enter()` 展开输入法（bind g_input + open_mode(ZH) + allow_send）；旧 PANEL_KEY 页不再可达。输入法收起/发送/切系统后 `g_tab` 归 0（回「选项」格）；`ask_to_keyboard()` 同走 `chat_ime_enter()`；流式期间十字键切进键盘格也补了触摸转发（live_pad_keys） |
+| 2 | 思考疯狂吐字 → 一下占满屏并开始向下滚 | ✅ 思考正文**不再内联**进消息流：`live thinking` 时顶屏底部画固定 2 行小窗 `think_win_render()`（标题「正在思考… N 字 · 点[思考]看完整」+ 尾部一行 `think_tail_fit()`），不参与排版、不触发 reanchor；消息里流式期间连折叠标题也不画（`think_header_shown`），正文开始才出现「思 思考过程（N 字）▶」一行 |
+
+- 完整思考：`g_think_open` 的含义改为"阅读浮层开着的那一条"。点下屏页眉「思考 ▶/▼」（`CHAT_BTN_THINK`，选项格页眉 `chat_think_button_draw()` 画）→ `think_view_render()` 盖住顶屏内容区：标题 + `text_next_line_bytes()`（text.c 新增公开 API）按行滚动（↑↓/摇杆，`think_view_scroll()`），B 或再点「思考」收起；流式期间点开默认贴尾巴跟随（`g_think_follow`/`think_view_follow()`），滚到底自动恢复跟随；B 在 `chat_live_tick` 里先收浮层、不当作取消请求。
+- 修掉一个旧漏：`g_live_thinking` 以前只在"收到正文"时才清，失败/叫停/进屏都不清 → 现在 do_real_send 开头、流结束（含失败/叫停，并 `text_changed` 让标题出现）、chat_enter 都复位。
+- 验收脚本同步：SCRIPT_M / SCRIPT_2 第二轮改为「SELECT 填短语 → Y 开输入法 → Y 发送」（旧流程是"已在键盘格直接 Y"）。
+- 模拟器冒烟：IE PASS、M PASS（两轮 OK）、SB PASS、G PASS、T PASS；2 仍红（确认屏默认焦点老问题：A 点了允许，基线就在红名单）。完整回归未重跑。
+- 产物：`release/AIConsole-0.99.25.3dsx` 7800084、`AIConsole-0.99.25.cia` 5554112；`dist/AIConsole-0.99.25-pack.zip` OK。
+
 ## 2026-10-10：字库升 8bit 灰度（抗锯齿）—— 代码完成，**待真机/模拟器验证**
 
 用户反馈"字体太糟糕"。根因不是字形丑，是 **1bpp 每像素只有 0/1 两态**，

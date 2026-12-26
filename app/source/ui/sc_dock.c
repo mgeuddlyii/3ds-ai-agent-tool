@@ -35,6 +35,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "app.h"
 #include "screen.h"
@@ -157,6 +158,16 @@ static HtmlDoc g_doc;
 static int     g_top;
 static bool    g_loaded;
 static char    g_docname[64];
+/* ★ 2026-12-18：自动打开 AI 做出来的 HTML 要用的状态。
+ *   docpath —— 完整路径（file.write 在 L4/L5 允许写 out/ 之外的绝对路径）
+ *   docsize —— 载入时那份文件的字节数（sdmc 没有 mtime：文件被重写、大小变了
+ *              就重读；大小没变就不动，保住滚动位置）
+ *   docpin  —— 这份是用户从「文件」里亲手点的：有**新写出来的** HTML 之前不抢它
+ *   pinrec  —— 点开那份时 actions_last_html() 的快照（判断"有没有新 HTML"） */
+static char    g_docpath[192];
+static long    g_docsize = -1;
+static bool    g_docpin;
+static char    g_pinrec[192];
 
 /* ------------------------------------------------------------------ 矩形 */
 
@@ -261,22 +272,219 @@ static void scan_files(void)
     closedir(d);
 }
 
+/* 载入一份文档到「浏览」。pin=true：用户在「文件」里亲手点的
+ * （有**新写出来的** HTML 之前，进「浏览」格不会把它换掉 —— 见 dockui_browse_latest）。 */
+static bool browse_load(const char *path, const char *name, bool pin)
+{
+    struct stat st;
+
+    g_loaded = html_parse_file(path, &g_doc);
+    g_top = 0;
+    snprintf(g_docname, sizeof g_docname, "%s", name);
+    snprintf(g_docpath, sizeof g_docpath, "%s", path);
+    g_docsize = (stat(path, &st) == 0) ? (long)st.st_size : -1;
+
+    if (g_loaded && g_doc.count > 0) {
+        const char *rec;
+
+        g_panel  = PANEL_BROWSE;
+        g_sel    = 0;
+        g_docpin = pin;
+        if (pin) {
+            rec = actions_last_html();
+            snprintf(g_pinrec, sizeof g_pinrec, "%s", rec ? rec : "");
+        }
+        app_status_set("%s · %d 行", g_docname, g_doc.count);
+        return true;
+    }
+    app_status_set("打不开 %s（不是文本 / 空文件）", name);
+    return false;
+}
+
 static void open_doc(const char *name)
 {
     char path[192];
 
     snprintf(path, sizeof path, "%s/%s", actions_dir(), name);
-    g_loaded = html_parse_file(path, &g_doc);
-    g_top = 0;
-    snprintf(g_docname, sizeof g_docname, "%s", name);
+    browse_load(path, name, true);
+}
 
-    if (g_loaded && g_doc.count > 0) {
-        g_panel = PANEL_BROWSE;
-        g_sel = 0;
-        app_status_set("%s · %d 行", g_docname, g_doc.count);
-    } else {
-        app_status_set("打不开 %s（不是文本 / 空文件）", name);
+/* 后缀是不是 .html / .htm（大小写不敏感；结尾匹配，不认 "a.html.bak"）。 */
+static bool html_suffix(const char *n)
+{
+    static const char *const EXT[2] = { ".html", ".htm" };
+
+    for (int e = 0; e < 2; ++e) {
+        size_t el = strlen(EXT[e]);
+        size_t nl = strlen(n);
+        size_t i;
+
+        if (nl <= el)
+            continue;
+        for (i = 0; i < el; ++i) {
+            char c = n[nl - el + i];
+
+            if (c >= 'A' && c <= 'Z')
+                c = (char)(c - 'A' + 'a');
+            if (c != EXT[e][i])
+                break;
+        }
+        if (i == el)
+            return true;
     }
+    return false;
+}
+
+/* 代码围栏落盘的文件名 codeNNN.ext 里的序号：越大越新。不是这种名字返回 -1。 */
+static int code_num(const char *n)
+{
+    int v = 0;
+
+    if (strncmp(n, "code", 4) != 0)
+        return -1;
+    n += 4;
+    if (*n < '0' || *n > '9')
+        return -1;
+    while (*n >= '0' && *n <= '9') {
+        v = v * 10 + (*n - '0');
+        if (v > 99999)
+            return -1;
+        ++n;
+    }
+    return v;
+}
+
+/* 找"最新的一份 HTML"：
+ *   ① actions_last_html() —— AI 最近一次写出去的 HTML（file.write 成功 /
+ *      代码围栏落盘时记的；持久化在 out/.last_html，重启还在）。这份可能是
+ *      out/ 之外的绝对路径（L4/L5 放行），目录扫描看不到，所以先认它；
+ *   ② 没有记录（文件是从电脑拷进来的、或者记录被删了）才扫 out/：
+ *      codeNNN.html 取编号最大的；其余名字按字典序兜底。
+ *
+ * ⚠️ 为什么不用 mtime 排新旧：3DS 的 sdmc 不提供文件修改时间（devkitARM 的
+ *    stat 里 st_mtime 恒为 0 —— 模拟器实测过），比 mtime 只会恒等。 */
+static bool newest_html(char *path, size_t pathcap, char *name, size_t namecap,
+                        struct stat *st_out)
+{
+    const char    *rec = actions_last_html();
+    const char    *base = actions_dir();
+    DIR           *d;
+    struct dirent *e;
+    bool           found = false;
+    int            best_rank = -1;
+
+    if (rec && html_suffix(rec)) {
+        struct stat st;
+
+        if (stat(rec, &st) == 0 && !S_ISDIR(st.st_mode)) {
+            const char *slash = strrchr(rec, '/');
+
+            snprintf(path, pathcap, "%.*s", (int)(pathcap - 1), rec);
+            snprintf(name, namecap, "%.*s", (int)(namecap - 1),
+                     slash ? slash + 1 : rec);
+            if (st_out)
+                *st_out = st;
+            return true;
+        }
+    }
+
+    d = opendir(base);
+    if (!d)
+        return false;
+
+    while ((e = readdir(d)) != NULL) {
+        char        full[192];
+        struct stat st;
+        int         rank;
+
+        if (!html_suffix(e->d_name))
+            continue;
+        {
+            size_t bl = strlen(base), nl = strlen(e->d_name);
+
+            if (bl + 1 + nl + 1 > sizeof full)
+                continue;                /* 名字长到装不下：跳过，不截成另一个路径 */
+            memcpy(full, base, bl);
+            full[bl] = '/';
+            memcpy(full + bl + 1, e->d_name, nl + 1);
+        }
+        if (stat(full, &st) != 0 || S_ISDIR(st.st_mode))
+            continue;
+
+        rank = code_num(e->d_name);
+        if (!found || rank > best_rank ||
+            (rank == best_rank && rank < 0 &&
+             strcmp(e->d_name, name) > 0)) {
+            found = true;
+            best_rank = rank;
+            snprintf(path, pathcap, "%.*s", (int)(pathcap - 1), full);
+            snprintf(name, namecap, "%.*s", (int)(namecap - 1), e->d_name);
+            if (st_out)
+                *st_out = st;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* ★ 2026-12-20：打开指定的一份文档（对话页「运行」按钮用）。
+ *   和从「文件」点开同一个语义（pin=true）：之后没有新 HTML 写出来之前，
+ *   切走再切回「浏览」不会被换回最新那份。 */
+void dockui_browse_open(const char *path, const char *name)
+{
+    char nm[64];
+
+    if (!path || !path[0])
+        return;
+    if (!name || !name[0]) {
+        const char *slash = strrchr(path, '/');
+
+        snprintf(nm, sizeof nm, "%.*s", (int)(sizeof nm - 1),
+                 slash ? slash + 1 : path);
+        name = nm;
+    }
+    g_panel = PANEL_BROWSE;
+    g_sel = 0;
+    if (browse_load(path, name, true))
+        app_note("dock: browse open %s", name);
+}
+
+/* ★★ 2026-12-18 用户要求：「如果它给我做出 HTML 文件……可以直接在
+ *    那一行底下的『浏览』里打开，直接就能看到它做出来一个小网页」。
+ *
+ *    以前「浏览」只是「文件」格的阅读器：没在「文件」里按过 A，进来就
+ *    只有一句提示。现在**切进「浏览」格时**（宿主每次切格都会调这里）
+ *    自动打开 AI 最近写出来的 HTML —— 不必先经过「文件」格。
+ *
+ *    不抢的两条：
+ *      · 用户从「文件」亲手点开的文档（pin）：只要点开之后没有**新**的
+ *        HTML 写出来（actions_last_html() 的记录没变），就不抢它；
+ *      · 当前显示的就是这一份、大小也没变：不重读（保住滚动位置）。 */
+void dockui_browse_latest(void)
+{
+    char        path[192], name[64];
+    struct stat st;
+    struct stat *stp = &st;
+
+    if (!newest_html(path, sizeof path, name, sizeof name, stp))
+        return;                      /* 一份 HTML 都没有：保持现状（空则显示提示） */
+
+    if (g_docpin) {
+        const char *rec = actions_last_html();
+
+        if (!rec)
+            rec = "";
+        if (strcmp(rec, g_pinrec) == 0)
+            return;                  /* 亲手点的那份，之后没有新 HTML */
+        /* 有新的 HTML 写出来了：pin 让位，落下去打开它 */
+    }
+
+    if (g_docpath[0] && strcmp(g_docpath, path) == 0 &&
+        stp->st_size >= 0 && (long)stp->st_size == g_docsize)
+        return;                      /* 同一份、大小没变：别把滚动位置重置了 */
+
+    if (browse_load(path, name, false))
+        app_note("dock: browse auto %s (%d lines)", name, g_doc.count);
 }
 
 /* 删到 .trash 而不是真删 —— 与 file.delete 动作同一个语义：
@@ -711,7 +919,7 @@ static void render_top(void)
 {
     float y = (float)W_TOP_CONTENT_Y;
 
-    w_bot_header(panel_name(g_panel));
+    w_top_header(panel_name(g_panel), NULL);   /* 2026-12-27：顶屏 400 宽，不能用 w_bot_header */
 
     switch (g_panel) {
     case PANEL_KEY:
@@ -826,17 +1034,35 @@ static const char *const IME_SYM[4] = {
 
 static bool g_sym_page;      /* false = ABC，true = 符号 */
 
+/* ---- 键盘几何（2026-12-26 改版：顶部常显内容框 + 底栏切换/大发送）---------
+ *   内容框    y   2 .. 38   （两行文字 + 光标；点框内移动光标；一直显示）
+ *   候选行    y  40 .. 62   （5 个 + 右端页码）
+ *   字母 4 行 y  64 / 94 / 124 / 154  （与旧版一致，键位手感不变）
+ *   底栏      y 184 .. 238  [输入法切换][空格][退格][上屏] + 右侧「发送」大键
+ * 旧版的"尾部回显 + 提示行"都撤了：字打上屏之后根本看不全，提示行也挤不下。
+ */
+#define IME_BOX_X    8.0f
+#define IME_BOX_Y    2.0f
+#define IME_BOX_W  304.0f
+#define IME_BOX_H   36.0f
+#define IME_BOX_TX  14.0f               /* 框内文字起点 */
+#define IME_BOX_TW 292.0f               /* 框内可用宽 */
+#define IME_BOX_L0   3.0f               /* 第一行 y */
+#define IME_BOX_L1  20.0f               /* 第二行 y */
+#define IME_CAND_Y  40.0f
+#define IME_CAND_H  22.0f
+#define IME_CAND_W  48.0f
+#define IME_CAND_N   5                  /* 一屏 5 个，右侧留给页码 */
+#define IME_CAND_X0 10.0f
+#define IME_PAGE_X 258.0f
+#define IME_PAGE_Y  42.0f
+
 #define IME_KEY_W   28.0f
 #define IME_KEY_GAP  2.0f
 #define IME_KEY_H   26.0f
-#define IME_ROW_Y0  64.0f       /* 4 行 × (26+4) = 64..180 */
+#define IME_ROW_Y0  64.0f
 #define IME_ROW_DY  30.0f
-#define IME_CAND_Y   8.0f
-#define IME_CAND_H  26.0f
-#define IME_CAND_W  48.0f
-#define IME_CAND_N   6          /* 一屏显示几个候选 */
 #define IME_ROW_N    4
-#define IME_ACT_Y  184.0f
 
 static const char *ime_row(int row)
 {
@@ -859,29 +1085,50 @@ static Rect ime_key_rect(int row, int col)
 static Rect ime_cand_rect(int i)
 {
     Rect r;
-    r.x = (float)W_BOT_MARGIN + (float)i * (IME_CAND_W + IME_KEY_GAP);
+    r.x = IME_CAND_X0 + (float)i * (IME_CAND_W + IME_KEY_GAP);
     r.y = IME_CAND_Y;
     r.w = IME_CAND_W;
     r.h = IME_CAND_H;
     return r;
 }
 
-/* 动作行 5 个：页面切换 / 空格 / 退格 / 上屏 / 发送（5×56 + 4×5 = 300）。
- *
- * ★ 2026-11-18：从 4 个扩到 5 个，加的就是「发送」。
- *   原来这一行只有"上屏"，发出去必须先按 B 收起键盘、再回聊天格找发送键 ——
- *   用户的原话是「打完了发不上去，我只有退到主页面后才能发送」。
- *   一个输入法没有"发送"这一格，就是逼人绕路。 */
+/* 底栏 5 格：
+ *   0 输入法切换（中文输入 ↔ 英文输入 → 系统键盘；宽度够写四个字）
+ *   1 空格  2 退格  3 上屏
+ *   4 「发送」—— 底栏里唯一加高到 54px、占满右下角的大键。
+ *     !g_ime_sendable（改字段的键盘）时它是「收起」。 */
 static Rect ime_act_rect(int i)
 {
-    static const float ws[5] = { 56.0f, 56.0f, 56.0f, 56.0f, 56.0f };
+    static const float xs[5] = { 10.0f, 104.0f, 150.0f, 196.0f, 244.0f };
+    static const float ws[5] = { 90.0f,  42.0f,  42.0f,  42.0f,  66.0f };
     Rect r;
-    r.x = (float)W_BOT_MARGIN + (float)i * (56.0f + 5.0f);
-    r.y = IME_ACT_Y;
+    r.x = xs[i];
     r.w = ws[i];
-    r.h = 30.0f;
+    if (i == 4) { r.y = 184.0f; r.h = 54.0f; }
+    else        { r.y = 192.0f; r.h = 34.0f; }
     return r;
 }
+
+/* 符号页开关（"123"/"abc"）：放在第三排字母左边的空位（x 10..52）。
+ * 原来它是底栏第 0 格；改版后那一格让给了「输入法切换」。 */
+static Rect ime_sym_rect(void)
+{
+    return (Rect){ 10.0f, 124.0f, 42.0f, 26.0f, 0 };
+}
+
+/* ★★ 2026-12-26 改版：光标 + 输入法模式
+ *
+ * 之前所有输入都只能**追加到末尾**，退格键又只删拼音串 ——
+ * 打上去的中文压根删不掉，也没法改中间一个字。
+ * 现在 g_cur 是目标缓冲里的字节下标（始终落在 UTF-8 码点边界）：
+ *   · 拼音上屏 / 英文 / 数字 / 空格 都**插在光标处**，插完光标跟着往后走
+ *   · 退格删光标前一个字符（拼音串非空时删的是最后一个拼音字母）
+ *   · 点顶部内容框 = 把光标移到离手指最近的字缝 */
+#define IME_MODE_ZH  0
+#define IME_MODE_EN  1
+static size_t g_cur;
+static int    g_ime_mode;
+static bool   g_sys_req;     /* 请求宿主张开系统软键盘（swkbd 无法自绘） */
 
 /* ★ 上屏目标。NULL = 写工作台面板的 g_text（老行为）；
  *   宿主屏可以 bind 到自己的输入框（对话页的 g_input）。
@@ -901,46 +1148,180 @@ static const char *ime_dst_now(void)
     return g_ime_dst ? g_ime_dst : txt();
 }
 
-/* 取字符串的**尾部**，按**像素**装进 avail_px，切点对齐到 UTF-8 码点起点。
- *
- * 为什么是尾部不是头部：输入框里的字越打越多，用户想看的是"我刚打的
- * 那几个字进去了没有"，而不是这句话的开头。行宽只有 300px、还是左对齐
- * 画的，所以溢出时被砍掉的是右边 —— 那正好要把有限的宽度留给尾部。
- *
- * 为什么按像素而不是按字节：一个汉字 16px、一个字母 8px，按字节切
- * 在"中文夹英文"的句子上会时松时紧，松的时候整行顶出右边缘，
- * 被护栏记成溢出（w_overflow_last 会一直挂着这一行）。 */
-static const char *ime_tail_px(const char *s, int avail_px)
+/* ---- 输入框排版（2026-12-26 改版）----------------------------------------
+ * 顶部内容框是唯一的"我打了什么"的权威显示：把已上屏文字 + 光标处的
+ * 拼音串（用 [ ] 括起来）拼成一串，按像素宽度折行，只显示光标所在
+ * 的两行（光标在长文里移动时自动滚窗）。点框 = 把光标放到最近的字缝。 */
+
+static char *ime_buf(size_t *cap)
 {
-    int n = (int)strlen(s);
-    int used = 0;
-    int i = n;
+    if (g_ime_dst) { if (cap) *cap = g_ime_cap; return g_ime_dst; }
+    if (cap) *cap = txt_cap();
+    return txt();
+}
 
-    if (avail_px <= 0)
-        return s + n;
+static void ime_cur_clamp(void)
+{
+    char  *d = ime_buf(NULL);
+    size_t len = strlen(d);
 
-    /* 从尾部往前按码点累加宽度 */
-    while (i > 0) {
-        int  start = i - 1;
-        char cp[8];
-        int  len, cw;
+    if (g_cur > len) g_cur = len;
+    while (g_cur > 0 && ((unsigned char)d[g_cur] & 0xC0) == 0x80)
+        g_cur--;
+}
 
-        while (start > 0 && ((unsigned char)s[start] & 0xC0) == 0x80)
-            --start;
+static int ime_cp_len(const char *s)
+{
+    unsigned char c = (unsigned char)s[0];
 
-        len = i - start;
-        if (len > (int)sizeof cp - 1)
-            len = (int)sizeof cp - 1;
-        memcpy(cp, s + start, (size_t)len);
-        cp[len] = '\0';
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
 
-        cw = text_width(cp);
-        if (used + cw > avail_px)
-            break;
-        used += cw;
-        i = start;
+static int ime_cp_w(const char *s, int avail)
+{
+    char cp[8];
+    int  n = ime_cp_len(s);
+
+    if (n > avail) n = avail;
+    if (n > 7) n = 7;
+    memcpy(cp, s, (size_t)n);
+    cp[n] = '\0';
+    return text_width(cp);
+}
+
+/* 删光标前一个字符（整码点）。空文本 / 光标在头时什么都不做。 */
+static bool ime_del_back(void)
+{
+    char  *d = ime_buf(NULL);
+    size_t len, prev;
+
+    ime_cur_clamp();
+    if (g_cur == 0)
+        return false;
+    len  = strlen(d);
+    prev = g_cur - 1;
+    while (prev > 0 && ((unsigned char)d[prev] & 0xC0) == 0x80)
+        prev--;
+    memmove(d + prev, d + g_cur, len - g_cur + 1);
+    g_cur = prev;
+    app_note("ime: del cur=%d", (int)g_cur);
+    return true;
+}
+
+#define IME_VIEW_MAX 16
+typedef struct {
+    char shown[320];              /* dst 基础上在光标处插入 "[拼音]" 的整串 */
+    int  ls[IME_VIEW_MAX + 1];    /* 每行起始字节；ls[nlines] = 总长 */
+    int  nlines;
+    int  caret;                   /* shown 里的光标位置 */
+    int  comp_at, comp_len;       /* "[拼音]" 的起点与长度；无拼音时 comp_at=-1 */
+    int  v0;                      /* 可见窗口的起始行 */
+} ImeView;
+
+static void ime_view_build(ImeView *v, const char *pin, const char *dst)
+{
+    size_t dl = strlen(dst);
+    int n, len, i;
+    float w = 0;
+
+    if (g_cur > dl) g_cur = dl;
+    while (g_cur > 0 && ((unsigned char)dst[g_cur] & 0xC0) == 0x80)
+        g_cur--;
+
+    snprintf(v->shown, sizeof v->shown, "%.*s", (int)g_cur, dst);
+    n = (int)strlen(v->shown);
+    v->comp_at = -1;
+    v->comp_len = 0;
+    if (pin && pin[0]) {
+        v->comp_at = n;
+        snprintf(v->shown + n, sizeof v->shown - (size_t)n, "[%s]", pin);
+        n = (int)strlen(v->shown);
+        v->comp_len = n - v->comp_at;
     }
-    return s + i;
+    snprintf(v->shown + n, sizeof v->shown - (size_t)n, "%s", dst + g_cur);
+    v->caret = (int)g_cur;
+
+    len = (int)strlen(v->shown);
+    v->nlines = 1;
+    v->ls[0] = 0;
+    i = 0;
+    while (i < len) {
+        int cl = ime_cp_len(v->shown + i);
+        int cw;
+
+        if (i + cl > len) cl = len - i;
+        cw = ime_cp_w(v->shown + i, cl);
+        if (w + cw > IME_BOX_TW && i > v->ls[v->nlines - 1] && v->nlines < IME_VIEW_MAX) {
+            v->ls[v->nlines++] = i;
+            w = 0;
+        }
+        w += cw;
+        i += cl;
+    }
+    v->ls[v->nlines] = len;
+
+    {
+        int cl = 0;
+        int k;
+
+        for (k = 0; k < v->nlines; ++k)
+            if (v->caret >= v->ls[k]) cl = k;
+        v->v0 = (cl >= 2) ? cl - 1 : 0;
+        if (v->v0 < 0) v->v0 = 0;
+        if (v->v0 > v->nlines - 1) v->v0 = v->nlines - 1;
+    }
+}
+
+/* 点内容框 → 光标移到离点击位置最近的字缝（上下半按可见两行分）。 */
+static void ime_cursor_from_tap(int tx, int ty)
+{
+    static ImeView v;
+    int li, start, end, i, best;
+    float acc = 0, bestd = 1e9f, txr;
+    size_t dl;
+
+    ime_view_build(&v, ime_input(), ime_dst_now());
+    li = (ty < (int)(IME_BOX_Y + IME_BOX_H * 0.5f)) ? v.v0 : v.v0 + 1;
+    if (li >= v.nlines) li = v.nlines - 1;
+    if (li < 0) return;
+
+    start = v.ls[li];
+    end   = v.ls[li + 1];
+    txr   = (float)tx - IME_BOX_TX;
+    best  = start;
+    i     = start;
+    for (;;) {
+        float d = acc - txr;
+        if (d < 0) d = -d;
+        if (d < bestd) { bestd = d; best = i; }
+        if (i >= end) break;
+        {
+            int cl = ime_cp_len(v.shown + i);
+            if (i + cl > end) cl = end - i;
+            acc += (float)ime_cp_w(v.shown + i, cl);
+            i += cl;
+        }
+    }
+
+    /* shown 下标 → dst 下标：拼音串是"虚拟"的，光标不能落进它中间 */
+    if (v.comp_len > 0 && best > v.comp_at) {
+        best = (best >= v.comp_at + v.comp_len) ? best - v.comp_len : v.comp_at;
+    }
+    dl = strlen(ime_dst_now());
+    if (best < 0) best = 0;
+    if ((size_t)best > dl) best = (int)dl;
+    {
+        const char *d = ime_dst_now();
+
+        while (best > 0 && ((unsigned char)d[best] & 0xC0) == 0x80)
+            best--;
+    }
+    g_cur = (size_t)best;
+    app_note("ime: cur=%d", (int)g_cur);
 }
 
 /* ---- 通用行内编辑器（2026-10-27）----------------------------------------
@@ -987,6 +1368,7 @@ static bool   g_ime_sendable;
 #define IME_ID_KEY(r, c)  ((r) * 32 + (c))
 #define IME_ID_CAND(i)    (200 + (i))
 #define IME_ID_ACT(i)     (300 + (i))
+#define IME_ID_SYM         150
 
 static int g_ime_hit_id = -1;
 static u64 g_ime_hit_ms;
@@ -1026,6 +1408,9 @@ bool dockui_edit_open(char *dst, size_t cap, const char *title)
     g_sym_page = false;
     g_cpage = 0;
     ime_reset();
+    g_cur = strlen(dst);
+    g_ime_mode = IME_MODE_EN;   /* 填 Key / 网址 / 模型名这类字段：默认英文直输 */
+    g_sys_req = false;
     snprintf(g_ime_title, sizeof g_ime_title, "%s", title ? title : "");
     return true;
 }
@@ -1036,6 +1421,7 @@ void dockui_edit_close(void)
     g_ime_edit = false;
     g_ime_sendable = false;
     g_send_req = false;
+    g_sys_req = false;
     g_ime_hit_id = -1;          /* 同上：别让下次打开先闪一下 */
     g_ime_title[0] = '\0';
     ime_reset();
@@ -1065,6 +1451,7 @@ bool dockui_ime_type(const char *utf8)
     dst[0] = '\0';
 
     ime_reset();                 /* 顺手清掉可能残留的拼音串 */
+    g_cur = 0;                   /* 整串替换：从头上写（ime_append 会插在光标处） */
     return ime_append(utf8);
 }
 
@@ -1074,76 +1461,109 @@ bool dockui_ime_type(const char *utf8)
 static bool ime_append(const char *utf8)
 {
     char  *dst;
-    size_t cap, used, need;
+    size_t cap, len, need;
 
     if (!utf8 || !utf8[0])
         return true;
-    if (g_ime_dst) { dst = g_ime_dst; cap = g_ime_cap; }
-    else           { dst = txt();      cap = txt_cap(); }
-
-    used = strlen(dst);
+    dst = ime_buf(&cap);
+    ime_cur_clamp();
+    len  = strlen(dst);
     need = strlen(utf8);
-    if (used + need + 1 > cap) {
-        app_status_set("文本已满（%d 字节）", (int)used);
+    if (len + need + 1 > cap) {
+        app_status_set("文本已满（%d 字节）", (int)len);
         return false;
     }
-    memcpy(dst + used, utf8, need);
-    dst[used + need] = '\0';
+    /* 插在光标处：光标默认在末尾时与旧行为一致；点了框中间就插在中间 */
+    memmove(dst + g_cur + need, dst + g_cur, len - g_cur + 1);
+    memcpy(dst + g_cur, utf8, need);
+    g_cur += need;
     return true;
 }
 
 static void ime_commit_idx(int i)
 {
     const char *c = ime_cand(i);
-    char  *dst;
-    size_t cap, used, need;
 
     if (!c || !c[0])
         return;
-
-    if (g_ime_dst) {
-        dst = g_ime_dst;
-        cap = g_ime_cap;
-    } else {
-        dst = txt();
-        cap = txt_cap();
-    }
-
-    used = strlen(dst);
-    need = strlen(c);
-    if (used + need + 1 > cap) {
-        app_status_set("文本已满（%d 字节），先送到对话清空", (int)used);
+    /* 上屏 = 把候选插在光标处（ime_append 内部处理容量/整字拒绝） */
+    if (!ime_append(c))
         return;
-    }
-    memcpy(dst + used, c, need);
-    dst[used + need] = '\0';
-    ime_commit(i, (char[16]){0}, 16);      /* 只为清掉输入串 */
+    ime_commit(i, (char[16]){0}, 16);      /* 只为清掉拼音串 */
     g_cpage = 0;
 }
 
 void dockui_render_ime(void)
 {
+    static ImeView v;
+    const char *pin = ime_input();
+    const char *dst = ime_dst_now();
     int n = ime_cand_count();
-    char buf[160];
+    int pages = (n + IME_CAND_N - 1) / IME_CAND_N;
 
-    /* 候选（按页） */
+    ime_view_build(&v, pin, dst);
+
+    /* ---- 顶部内容框（常显：两行文字 + 光标） ---- */
     {
-        int base = g_cpage * IME_CAND_N;
-        int pages = (n + IME_CAND_N - 1) / IME_CAND_N;
+        Rect box = { IME_BOX_X, IME_BOX_Y, IME_BOX_W, IME_BOX_H, 0 };
+        int cline = 0, k;
+
+        w_panel(&box, w_c(C_SLOT_BG), w_c(C_SLOT_ACCENT));
+        for (k = 0; k < v.nlines; ++k)
+            if (v.caret >= v.ls[k]) cline = k;
+
+        if (!v.shown[0]) {
+            w_line(IME_BOX_TX, IME_BOX_L0 + 2.0f, IME_BOX_TW, "输入内容会显示在这里",
+                   w_c(C_SLOT_MUTED));
+        } else {
+            for (k = 0; k < 2; ++k) {
+                int li = v.v0 + k;
+                int a, b, ln;
+                char lb[320];
+
+                if (li >= v.nlines) break;
+                a = v.ls[li];
+                b = v.ls[li + 1];
+                ln = b - a;
+                if (ln > (int)sizeof lb - 1) ln = (int)sizeof lb - 1;
+                memcpy(lb, v.shown + a, (size_t)ln);
+                lb[ln] = '\0';
+                if (!lb[0]) break;
+                w_line(IME_BOX_TX, k == 0 ? IME_BOX_L0 : IME_BOX_L1, IME_BOX_TW, lb,
+                       w_c(C_SLOT_FG));
+            }
+        }
+
+        /* 光标：2px 粗竖线（跟着内容一起滚窗） */
+        if (v.shown[0] && cline >= v.v0 && cline < v.v0 + 2) {
+            int a = v.ls[cline], ln = v.caret - a;
+            char pre[320];
+            float cx, cy;
+
+            if (ln < 0) ln = 0;
+            if (ln > (int)sizeof pre - 1) ln = (int)sizeof pre - 1;
+            memcpy(pre, v.shown + a, (size_t)ln);
+            pre[ln] = '\0';
+            cx = IME_BOX_TX + (float)text_width(pre);
+            cy = (cline == v.v0) ? IME_BOX_L0 : IME_BOX_L1;
+            r_rect(&(Rect){ cx, cy, 2.0f, 16.0f, 0 }, w_c(C_SLOT_ACCENT));
+        }
+    }
+
+    /* ---- 候选行（拼音有候选才画；没候选时给一句模式提示） ---- */
+    if (n > 0) {
+        int base, i;
 
         if (pages < 1) pages = 1;
-        if (g_cpage >= pages) { g_cpage = pages - 1; base = g_cpage * IME_CAND_N; }
+        if (g_cpage >= pages) g_cpage = pages - 1;
+        base = g_cpage * IME_CAND_N;
 
-        for (int i = 0; i < IME_CAND_N; ++i) {
+        for (i = 0; i < IME_CAND_N; ++i) {
             Rect r = ime_cand_rect(i);
             int k = base + i;
             /* ⚠️ ime_cand() 可能返回 NULL（引擎内部缓冲失效/该位无候选）。
-             * 直接把 NULL 交给 w_button 会**在绘制阶段崩**，而且崩的时候
-             * 屏上已经画了一半 —— 看起来像"按了个字母程序就没了"。
-             * 2026-10-27 加这层防护：宁可不画，也不崩。 */
+             * 直接把 NULL 交给 w_button 会在绘制阶段崩，宁可不画也不崩。 */
             const char *c = (k < n) ? ime_cand(k) : NULL;
-            /* 按下反馈：手指正在按，或者刚刚按过（130ms 内）——
-             * 后者是这次加的重点，抬手之后还能看见一下。 */
             const bool hit = app_touch_on(&r) || ime_flashing(IME_ID_CAND(i));
 
             if (c && c[0])
@@ -1153,52 +1573,30 @@ void dockui_render_ime(void)
             else
                 w_button(&r, " ", W_BTN_DISABLED);
         }
-
-        /* 页码原来画在 y=38 左侧，和回显（y=40）撞在一起。
-         * 挪到页脚行右侧：那里本来只有一行键位提示，右边是空的。 */
         if (pages > 1) {
             char pg[16];
+
             snprintf(pg, sizeof pg, "%d/%d", g_cpage + 1, pages);
-            w_line((float)(W_BOT_MARGIN + W_BOT_USABLE - 40.0f), 218.0f, 40.0f,
-                   pg, w_c(C_SLOT_MUTED));
+            w_line(IME_PAGE_X, IME_PAGE_Y, 50.0f, pg, w_c(C_SLOT_MUTED));
         }
-    }
+    } else {
+        const char *hint;
 
-    /* 回显：**已上屏的字** + 正在拼的拼音。
-     *
-     * ★★ 2026-11-18 用户反馈：「我输入进去了之后，我无法看到它有没有发送上去」。
-     *   原来这一行只画 ime_input()（正在拼的拼音），候选一上屏就变回空白 ——
-     *   于是"我刚打的句子到底进没进输入框"在屏幕上是**完全看不出来**的，
-     *   更别说判断"发出去了没有"。
-     *   现在左边是已上屏内容的尾部，右边用 '|' 接上正在拼的拼音：
-     *     你好世界|nihao          ← 上屏了"你好世界"，还在拼 nihao
-     *     你好世界                ← 拼完了，按 Y 就能发
-     *     |ni                     ← 还没上屏
-     *
-     * ★ 2026-10-27 的 y 58 → 40 仍然有效：键盘从 3 行扩成 4 行之后
-     *   第一行落在 64，回显留在 58 会被字母键压掉一半（实拍只剩上半截）。 */
-    {
-        const char *pin  = ime_input();
-        const char *dst  = ime_dst_now();
-        /* 先给拼音留出它实际占的宽度，剩下的全归已上屏的字 ——
-         * 这样"拼音打得很长"也不会把整行顶出 300px。 */
-        int room = W_BOT_USABLE - text_width(pin) -
-                   (pin[0] ? text_width("|") : 0) - 2;
-        const char *tail = ime_tail_px(dst, room);
-
-        if (!tail[0] && !pin[0])
-            snprintf(buf, sizeof buf, "%s", "（打字母，上屏后按 Y 发送）");
+        if (g_ime_mode == IME_MODE_EN)
+            hint = "英文输入法 · 直接打字";
+        else if (pin[0])
+            hint = "没有候选 · 按 X 删拼音";
         else
-            snprintf(buf, sizeof buf, "%s%s%s", tail, pin[0] ? "|" : "", pin);
-
-        w_line((float)W_BOT_MARGIN, 40.0f, (float)W_BOT_USABLE, buf,
-               (pin[0] || tail[0]) ? w_c(C_SLOT_ACCENT) : w_c(C_SLOT_MUTED));
+            hint = "中文输入法 · 打字母出候选";
+        w_line((float)W_BOT_MARGIN, IME_CAND_Y + 2.0f, (float)W_BOT_USABLE,
+               hint, w_c(C_SLOT_MUTED));
     }
 
-    /* 字母/数字/符号键 */
+    /* ---- 字母/数字/符号键（4 行，几何与旧版一致） ---- */
     for (int row = 0; row < IME_ROW_N; ++row) {
         const char *keys = ime_row(row);
         int len = (int)strlen(keys);
+
         for (int col = 0; col < len; ++col) {
             Rect r = ime_key_rect(row, col);
             char k[2] = { keys[col], 0 };
@@ -1208,56 +1606,105 @@ void dockui_render_ime(void)
         }
     }
 
-    /* 动作行：切页 / 空格 / 退格 / 上屏 / 发送 */
+    /* 符号页开关（"123"/"abc"）：第三排左边空位 */
     {
-        Rect a0 = ime_act_rect(0), a1 = ime_act_rect(1);
-        Rect a2 = ime_act_rect(2), a3 = ime_act_rect(3), a4 = ime_act_rect(4);
-        /* 动作键的反馈对物理键尤其重要 —— 那几格没有"手指按在屏幕上"
-         * 这个信号，不闪就完全看不出按到了。 */
+        Rect rs = ime_sym_rect();
+        const int hit = app_touch_on(&rs) || ime_flashing(IME_ID_SYM);
+
+        w_button(&rs, g_sym_page ? "abc" : "123",
+                 hit ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
+    }
+
+    /* ---- 底栏：输入法切换 / 空格 / 退格 / 上屏 / 大发送 ---- */
+    {
+        Rect a0 = ime_act_rect(0), a1 = ime_act_rect(1), a2 = ime_act_rect(2);
+        Rect a3 = ime_act_rect(3), a4 = ime_act_rect(4);
         const int hit0 = app_touch_on(&a0) || ime_flashing(IME_ID_ACT(0));
         const int hit1 = app_touch_on(&a1) || ime_flashing(IME_ID_ACT(1));
         const int hit2 = app_touch_on(&a2) || ime_flashing(IME_ID_ACT(2));
         const int hit3 = app_touch_on(&a3) || ime_flashing(IME_ID_ACT(3));
         const int hit4 = app_touch_on(&a4) || ime_flashing(IME_ID_ACT(4));
+        const bool up_ok = (g_ime_mode == IME_MODE_ZH) && pin[0];
 
-        w_button(&a0, g_sym_page ? "abc" : "123",
+        w_button(&a0, (g_ime_mode == IME_MODE_EN) ? "英文输入" : "中文输入",
                  hit0 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
-        w_button(&a1, "空格",
-                 hit1 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
-        w_button(&a2, "退格",
-                 hit2 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
-        w_button(&a3, "上屏",
-                 hit3 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
-        /* 最后一格：对话页是「发送」（主色 —— 这是"打完就走"的那一下，
-         * 不做成主色的话五个按钮长得一样，用户还得读一遍字才找到出口）；
-         * 别的宿主是「收起」（那里"发送"没有意义）。 */
+        w_button(&a1, "空格", hit1 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
+        w_button(&a2, "退格", hit2 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
+        w_button(&a3, "上屏", up_ok ? (hit3 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL)
+                                    : W_BTN_DISABLED);
         w_button(&a4, g_ime_sendable ? "发送" : "收起",
                  hit4 ? (W_BTN_SELECTED | W_BTN_PRESSED)
                       : (g_ime_sendable ? W_BTN_PRIMARY : W_BTN_NORMAL));
     }
+}
 
-    /* 提示行：右手边要留给页码，所以只写四个键、不带 "=" 与多余空格。
-     * 原来那句 "A=上屏 X=退格 Y=空格 SELECT=完成 B=取消" 实测 291px > 256px，
-     * 被护栏记成溢出（右边还压着页码）。B=取消 是常识，省掉。
-     *
-     * ★ 2026-11-18：对话页的 Y 从"空格"改成"发送"、SELECT 改成"收起"。
-     *   屏上写的必须就是按键真正做的事 —— 这一条比省几个像素重要得多。 */
-    w_line((float)W_BOT_MARGIN, 218.0f, (float)W_BOT_USABLE - 44.0f,
-           g_ime_sendable ? "A上屏 X退格 Y发送 SELECT收起"
-                          : "A上屏 X退格 Y空格",
-           w_c(C_SLOT_FAINT));
+/* 退格：拼音串非空先删拼音字母；否则删光标前一个字符
+ * （2026-12-26 之前这里**只**删拼音，上屏的文字根本删不掉）。 */
+static void ime_do_backspace(void)
+{
+    g_cpage = 0;
+    if (g_ime_mode == IME_MODE_ZH && ime_input()[0]) {
+        ime_backspace();
+        return;
+    }
+    ime_del_back();
+}
+
+/* 空格：中文把当前候选上屏（若有）再补空格；英文直接空格 */
+static void ime_do_space(void)
+{
+    if (g_ime_mode == IME_MODE_ZH && ime_cand_count() > 0)
+        ime_commit_idx(0);
+    ime_append(" ");
+}
+
+/* 底栏「输入法」键：中文 → 英文 → 系统（只有能发送的键盘给系统这一档） */
+static void ime_mode_cycle(void)
+{
+    if (g_ime_mode == IME_MODE_ZH) {
+        g_ime_mode = IME_MODE_EN;
+        app_status_set("英文输入法：字母直接上屏");
+        app_note("ime: mode=EN");
+        return;
+    }
+    if (g_ime_sendable) {
+        /* 调起系统软键盘：宿主看到 g_sys_req 会开 swkbd 并收起本键盘 */
+        g_sys_req = true;
+        app_status_set("切换到系统输入法");
+        app_note("ime: sysreq");
+        return;
+    }
+    g_ime_mode = IME_MODE_ZH;
+    app_status_set("中文输入法：打字母出候选");
+    app_note("ime: mode=ZH");
+}
+
+bool dockui_ime_take_sysreq(void)
+{
+    if (!g_sys_req)
+        return false;
+    g_sys_req = false;
+    return true;
 }
 
 bool dockui_ime_touch(int tx, int ty)
 {
     int n = ime_cand_count();
 
+    /* 顶部内容框：点一下把光标移到最近的字缝（可改/删中间的字） */
+    if (w_hit(&(Rect){ IME_BOX_X, IME_BOX_Y, IME_BOX_W, IME_BOX_H, 0 }, tx, ty)) {
+        ime_cursor_from_tap(tx, ty);
+        return true;
+    }
+
     /* 候选（按页） */
-    {
+    if (n > 0) {
         int base = g_cpage * IME_CAND_N;
+
         for (int i = 0; i < IME_CAND_N; ++i) {
             Rect r = ime_cand_rect(i);
             int k = base + i;
+
             if (k < n && ime_cand(k) && w_hit(&r, tx, ty)) {
                 ime_flash(IME_ID_CAND(i));
                 ime_commit_idx(k);
@@ -1270,21 +1717,23 @@ bool dockui_ime_touch(int tx, int ty)
     for (int row = 0; row < IME_ROW_N; ++row) {
         const char *keys = ime_row(row);
         int len = (int)strlen(keys);
+
         for (int col = 0; col < len; ++col) {
             Rect r = ime_key_rect(row, col);
+
             if (w_hit(&r, tx, ty)) {
                 char ch = keys[col];
+
                 ime_flash(IME_ID_KEY(row, col));
                 g_cpage = 0;
-                if (ch >= 'a' && ch <= 'z') {
-                    /* 字母进拼音引擎（可能要组候选） */
+                if (ch >= 'a' && ch <= 'z' && g_ime_mode == IME_MODE_ZH) {
+                    /* 中文模式：字母进拼音引擎（可能要组候选） */
                     if (!ime_push(ch))
                         app_status_set("输入串满了（%d 字母）", IME_INPUT_MAX);
                 } else {
-                    /* 数字/符号**先上屏当前候选**再追加，否则 "ni1" 会把
-                     * 已经打出来的拼音串卡在输入行里，用户以为按键丢了。 */
-                    int nc = ime_cand_count();
-                    if (nc > 0)
+                    /* 中文模式下的数字/符号先把候选上屏（"ni1" 不卡拼音）；
+                     * 英文模式的字母/数字/符号直接插在光标处 */
+                    if (g_ime_mode == IME_MODE_ZH && ime_cand_count() > 0)
                         ime_commit_idx(0);
                     ime_append((char[2]){ ch, 0 });
                 }
@@ -1293,29 +1742,37 @@ bool dockui_ime_touch(int tx, int ty)
         }
     }
 
-    /* 动作 */
+    /* 符号页开关 */
     {
-        Rect a0 = ime_act_rect(0), a1 = ime_act_rect(1);
-        Rect a2 = ime_act_rect(2), a3 = ime_act_rect(3), a4 = ime_act_rect(4);
-        if (w_hit(&a0, tx, ty)) { ime_flash(IME_ID_ACT(0));
-                                  g_sym_page = !g_sym_page; g_cpage = 0; return true; }
-        if (w_hit(&a1, tx, ty)) {
-            int nc = ime_cand_count();
-            ime_flash(IME_ID_ACT(1));
-            if (nc > 0) ime_commit_idx(0);
-            ime_append(" ");
+        Rect rs = ime_sym_rect();
+
+        if (w_hit(&rs, tx, ty)) {
+            ime_flash(IME_ID_SYM);
+            g_sym_page = !g_sym_page;
+            g_cpage = 0;
             return true;
         }
-        if (w_hit(&a2, tx, ty)) { ime_flash(IME_ID_ACT(2));
-                                  g_cpage = 0; ime_backspace(); return true; }
-        if (w_hit(&a3, tx, ty)) { ime_flash(IME_ID_ACT(3));
-                                  ime_commit_idx(0); return true; }
+    }
+
+    /* 底栏动作 */
+    {
+        Rect a0 = ime_act_rect(0), a1 = ime_act_rect(1), a2 = ime_act_rect(2);
+        Rect a3 = ime_act_rect(3), a4 = ime_act_rect(4);
+
+        if (w_hit(&a0, tx, ty)) { ime_flash(IME_ID_ACT(0)); ime_mode_cycle(); return true; }
+        if (w_hit(&a1, tx, ty)) { ime_flash(IME_ID_ACT(1)); ime_do_space(); return true; }
+        if (w_hit(&a2, tx, ty)) { ime_flash(IME_ID_ACT(2)); ime_do_backspace(); return true; }
+        if (w_hit(&a3, tx, ty)) {
+            ime_flash(IME_ID_ACT(3));
+            if (g_ime_mode == IME_MODE_ZH)
+                ime_commit_idx(0);
+            return true;
+        }
         if (w_hit(&a4, tx, ty)) {
             ime_flash(IME_ID_ACT(4));
-            /* 还在拼的那一段先上屏，再决定发还是收 ——
-             * 不先上屏的话，"ni" 会留在输入串里，发出去的是没有它的半句话。 */
-            int nc = ime_cand_count();
-            if (nc > 0) ime_commit_idx(0);
+            /* 还在拼的那一段先上屏，再决定发还是收 */
+            if (g_ime_mode == IME_MODE_ZH && ime_cand_count() > 0)
+                ime_commit_idx(0);
             if (g_ime_sendable) g_send_req = true;
             else                g_ime     = false;
             return true;
@@ -1327,60 +1784,40 @@ bool dockui_ime_touch(int tx, int ty)
 
 void dockui_ime_keys(u32 down)
 {
-    /* 翻页：L/R 两个键（左右方向键留给"移动光标"的未来用途，
-     * 这里先用肩键，不会和任何东西冲突）。 */
+    /* 翻页：L/R 两个键 */
     if (down & KEY_L) { ime_flash(IME_ID_ACT(0));
                         if (g_cpage > 0) --g_cpage; return; }
     if (down & KEY_R) { ime_flash(IME_ID_ACT(0)); ++g_cpage; return; }
 
-    /* ★ B 不在这里处理了：宿主屏（sc_chat / sc_keyedit 等）已经在
-     *   自己的 handle 最前面统一接管 —— 有输入就先清、没有就退屏。
-     *   留在这里会造成"两处各吃一次"，正是真机上"按 B 没反应"的来源。 */
-    if (down & KEY_A) { ime_flash(IME_ID_ACT(3)); ime_commit_idx(0); return; }
-    if (down & KEY_X) { ime_flash(IME_ID_ACT(2)); g_cpage = 0; ime_backspace(); return; }
+    /* B 不在这里处理：宿主屏（sc_chat / sc_keyedit 等）在自己开头统一接管 */
+    if (down & KEY_A) { ime_flash(IME_ID_ACT(3));
+                        if (g_ime_mode == IME_MODE_ZH) ime_commit_idx(0);
+                        return; }
+    if (down & KEY_X) { ime_flash(IME_ID_ACT(2)); ime_do_backspace(); return; }
 
-    /* ★★ 2026-11-18 用户反馈：「打完了发不上去，我只有退到主页面后才能发送」。
-     *
-     *   查下来是键位自相矛盾：
-     *     · 键盘格的页脚写着「Y 发送」；
-     *     · 可一进 IME，Y 被这里吃成"空格"，而且是**看不见的**空格；
-     *     · IME 里没有任何发送入口（动作行只有 123/空格/退格/上屏）；
-     *     · SELECT 的提示写着"完成"，这里却根本没接 SELECT。
-     *   于是用户只能：收起键盘 → 回聊天格 → 再找发送键。
-     *   三个自相矛盾叠在一起，出来的就是"发不出去"。
-     *
-     *   现在（**仅当宿主开了 sendable**，即对话页）：
-     *     Y      = 先上屏，再登记发送（宿主这一帧就取走并发出去）
-     *     SELECT = 收起键盘（不发送，字留在输入框里，回聊天格按 A 再发）
-     *     空格   = 只保留按钮，不再占着 Y
-     *   设置页那类"填一格"的键盘不开 sendable，Y 仍是空格 —— 见 g_ime_sendable。 */
+    /* 对话页（g_ime_sendable）：
+     *   Y      = 先上屏，再登记发送
+     *   SELECT = 收起键盘（不发送，字留在输入框里）
+     * 别的宿主：Y = 空格。 */
     if (g_ime_sendable && (down & KEY_Y)) {
-        int nc = ime_cand_count();
-
         ime_flash(IME_ID_ACT(4));
-        if (nc > 0)
+        if (g_ime_mode == IME_MODE_ZH && ime_cand_count() > 0)
             ime_commit_idx(0);
         g_send_req = true;
         return;
     }
 
     if (g_ime_sendable && (down & KEY_SELECT)) {
-        int nc = ime_cand_count();
-
         ime_flash(IME_ID_ACT(4));
-        if (nc > 0)
+        if (g_ime_mode == IME_MODE_ZH && ime_cand_count() > 0)
             ime_commit_idx(0);
         g_ime = false;              /* 只收起键盘；字已经在上屏目标里了 */
         return;
     }
 
-    if (down & KEY_Y) {             /* 非对话页：老行为，Y = 空格 */
-        int nc = ime_cand_count();
-
+    if (down & KEY_Y) {             /* 非对话页：Y = 空格 */
         ime_flash(IME_ID_ACT(1));
-        if (nc > 0)
-            ime_commit_idx(0);
-        ime_append(" ");
+        ime_do_space();
         return;
     }
 }
@@ -1526,20 +1963,30 @@ void dockui_render(int panel)
          * ★ 2026-10-28 字号可调：这一格是**阅读区**，按设置放大。
          *   行高与"一屏几行"都必须跟着 text_line_h() 走 ——
          *   只放大字不放大行距，字会叠在一起，而排版护栏看不出来。 */
-        const int lh      = text_line_h();
-        const int row_cap = (int)((PANEL_BOT - PANEL_Y0) / (float)lh);
-        int y = 0;
+        const int lh = text_line_h();
+        float     yy = PANEL_Y0;
 
         r_text_scale_set(app_text_scale());
-        for (int i = g_top; i < g_doc.count && y < row_cap; ++i, ++y) {
+        /* ★ 2026-12-18：w_line → text_draw（带底边裁剪的折行）。
+         *   HTML 的一段正文常常几十个字，w_line 会把它截在屏幕右边
+         *   （超宽部分直接看不见，连省略号都没有）。现在按 w 折行，
+         *   画到面板底边为止；滚动仍按"文档行"（↑/↓ 一行），一屏能放下
+         *   多少行由折行后的实际高度决定。 */
+        for (int i = g_top; i < g_doc.count && yy < PANEL_BOT; ++i) {
             const HtmlLine *l = &g_doc.line[i];
-            float yy = PANEL_Y0 + (float)y * (float)lh;
-            w_line(x, yy, w, l->text,
-                   l->kind == HL_H1 || l->kind == HL_H2 || l->kind == HL_H3
-                       ? w_c(C_SLOT_ACC_DK) : w_c(C_SLOT_FG));
+            Rect   r = { x, yy, w, PANEL_BOT - yy, 0 };
+            RColor col = (l->kind == HL_H1 || l->kind == HL_H2 ||
+                          l->kind == HL_H3)
+                         ? w_c(C_SLOT_ACC_DK) : w_c(C_SLOT_FG);
+            int    got = text_draw(&r, l->text, col, lh);
+
+            if (got < 1)
+                break;               /* 底边连一行都放不下：这一屏到此为止 */
+            yy += (float)(got * lh);
         }
         if (!g_loaded)
-            w_wrap(x, PANEL_Y0, w, "在「文件」里选一个 .html 或 .txt 打开",
+            w_wrap(x, PANEL_Y0, w,
+                   "AI 写出 .html 后会自动打开在这里（也可在「文件」里选）",
                    w_c(C_SLOT_MUTED), lh);
         break;
     }
@@ -1563,8 +2010,15 @@ void dockui_render(int panel)
 
 /* ★ 2026-10-30：4 → 5。第 5 行是「复制代码」—— 一个**命令**行，
  * 不是旋钮（左右键对它无效，只认 A）。加它的原因：3DS 没有系统剪贴板，
- * 而所有按键都被占了，唯一不冲突的位置就是这里。 */
-#define OPT_ROWS  5
+ * 而所有按键都被占了，唯一不冲突的位置就是这里。
+ *
+ * ★ 2026-12-18：5 → 6。第 6 行是「回到底部」—— 同样是命令行。
+ * 上屏的对话能滚很长，摇杆一格一格往回推要好久才能回到最新；
+ * 用户要的是一颗"直接滚到最底下"的按钮。3DS 只有下屏能摸，
+ * 所以它在这儿（第 6 行 y=176..200，页脚在 214，不压）。
+ * 宿主（对话页）注册两个回调：at_bottom() 只影响值列那句话
+ * （"已在最新" / "按 A 跳到最新"），run() 才是真的滚。 */
+#define OPT_ROWS  6
 #define OPT_Y0    46.0f
 #define OPT_H     24.0f
 
@@ -1582,6 +2036,19 @@ void dockui_opt_set_copy(bool (*has)(void), void (*run)(void))
     g_copy_run = run;
 }
 
+/* 「回到底部」这一行（第 6 行，2026-12-18）的宿主回调。
+ * at_bottom() 为真时值列显示「已在最新」，否则显示「按 A 跳到最新」；
+ * run() 是按下 A / 点一下之后要做的（对话页那边：滚到最新 + 重新跟随）。
+ * 没注册就整行灰着 —— 与复制代码那一行同一个规矩。 */
+static bool (*g_jump_at)(void);
+static void (*g_jump_run)(void);
+
+void dockui_opt_set_jump(bool (*at_bottom)(void), void (*run)(void))
+{
+    g_jump_at  = at_bottom;
+    g_jump_run = run;
+}
+
 /* ★★ 2026-10-25 用户要求：
  *   「保证每个知识点都能连到思考强度开关；确定不了的，选项页那行字变灰、
  *    点不动；所有预设厂商都要明确能否控制。」
@@ -1595,6 +2062,8 @@ static bool opt_avail(int i)
 
     if (i == 4)
         return g_copy_has && g_copy_has();
+    if (i == 5)
+        return g_jump_run != NULL;
     if (i != 0)
         return true;
 
@@ -1661,6 +2130,11 @@ static void opt_value(int i, char *out, size_t n)
     case 4:
         snprintf(out, n, "%s", (g_copy_has && g_copy_has()) ? S(S0987) : S(S0988));
         break;
+    case 5:
+        /* 已经是"最新"时说已在，否则告诉他按 A 就能跳 —— 值列是这个面板
+         * 唯一能显示状态的地方（命令行的值不是档位，读起来像按钮说明）。 */
+        snprintf(out, n, "%s", (g_jump_at && g_jump_at()) ? S(S1031) : S(S1030));
+        break;
     default:
         /* ★ 这里原先写的是 S0001 / S0002 —— 而那两个编号真实内容是
          *   「这个键还没有对应实现」和「设置已改，但写不进配置文件」。
@@ -1678,7 +2152,8 @@ static void opt_label(int i, char *out, size_t n)
 {
     snprintf(out, n, "%s",
              i == 0 ? S(S0382) : i == 1 ? S(S0859)
-           : i == 2 ? S(S0858) : i == 4 ? S(S0986) : S(S0860));
+           : i == 2 ? S(S0858) : i == 4 ? S(S0986)
+           : i == 5 ? S(S1029) : S(S0860));
 }
 
 /* 切一格。**改完立刻 config_save()** —— 这一屏的价值就是"即时生效"，
@@ -1695,10 +2170,10 @@ static void opt_step(int i, int delta)
     if (!opt_avail(i))
         return;
 
-    /* 第 5 行是**命令**不是旋钮：左右键对它没有意义。
+    /* 第 5、6 行是**命令**不是旋钮：左右键对它们没有意义。
      * 不早退的话会掉进 default，去改别的设置 —— 那种"按左键把语言改了"
      * 的 bug 在屏上完全看不出来。 */
-    if (i == 4)
+    if (i >= 4)
         return;
 
     switch (i) {
@@ -1809,6 +2284,11 @@ bool dockui_touch_opt(int tx, int ty)
                     g_copy_run();
                 return true;
             }
+            if (i == 5) {           /* 「回到底部」同理：点一下就跳 */
+                if (g_jump_run)
+                    g_jump_run();
+                return true;
+            }
             opt_step(i, +1);        /* 点一下 = 换下一档，和设置屏一致 */
             return true;
         }
@@ -1820,11 +2300,16 @@ void dockui_keys_opt(u32 down)
 {
     if (down & KEY_UP)   { g_opt_sel = opt_step_row(g_opt_sel, -1); return; }
     if (down & KEY_DOWN) { g_opt_sel = opt_step_row(g_opt_sel, +1); return; }
-    /* 第 5 行是命令：A = 执行，左右键什么都不做（opt_step 里已经早退）。 */
+    /* 第 5/6 行是命令：A = 执行，左右键什么都不做（opt_step 里已经早退）。 */
     if (down & KEY_A) {
         if (g_opt_sel == 4) {
             if (g_copy_run && opt_avail(4))
                 g_copy_run();
+            return;
+        }
+        if (g_opt_sel == 5) {
+            if (g_jump_run)
+                g_jump_run();
             return;
         }
         opt_step(g_opt_sel, +1);
@@ -1922,14 +2407,17 @@ bool dockui_touch(int panel, int tx, int ty)
     switch (panel) {
     case PANEL_KEY:
         if (w_hit(&(Rect){ 10.0f,  126.0f, 146.0f, 36.0f, 0 }, tx, ty)) {
-            ime_reset();
-            g_cpage = 0;
-            g_ime = true;
-            app_status_set("拼音：打字母，选候选");
+            /* 「拼音」→ 中文输入法键盘。宿主绑了文本缓冲时允许直接发送 */
+            dockui_ime_open_mode(DOCKUI_IME_MODE_ZH);
+            if (g_txt_dst) g_ime_sendable = true;
+            app_status_set("中文输入法：打字母，选候选");
             return true;
         }
         if (w_hit(&(Rect){ 164.0f, 126.0f, 146.0f, 36.0f, 0 }, tx, ty)) {
-            key_edit();
+            /* 「英文键盘」→ 英文输入法键盘（底栏还能再切到系统输入法） */
+            dockui_ime_open_mode(DOCKUI_IME_MODE_EN);
+            if (g_txt_dst) g_ime_sendable = true;
+            app_status_set("英文输入法：字母直接上屏");
             return true;
         }
         if (w_hit(&(Rect){ 10.0f,  168.0f, 146.0f, 36.0f, 0 }, tx, ty)) {
@@ -2035,6 +2523,8 @@ static void dock_handle(u32 down, u32 held)
                     g_sel = 0;
                     if (i == PANEL_FILE)
                         scan_files();
+                    if (i == PANEL_BROWSE)
+                        dockui_browse_latest();
                     app_note("dock: rail -> %d", i);
                     return;
                 }
@@ -2048,12 +2538,14 @@ static void dock_handle(u32 down, u32 held)
         g_panel = (g_panel + PANEL_N - 1) % PANEL_N;
         g_sel = 0;
         if (g_panel == PANEL_FILE) scan_files();
+        if (g_panel == PANEL_BROWSE) dockui_browse_latest();
         return;
     }
     if (down & (KEY_RIGHT | KEY_R)) {
         g_panel = (g_panel + 1) % PANEL_N;
         g_sel = 0;
         if (g_panel == PANEL_FILE) scan_files();
+        if (g_panel == PANEL_BROWSE) dockui_browse_latest();
         return;
     }
 
@@ -2184,6 +2676,8 @@ void dockui_keys(int panel, u32 down)
     case PANEL_BROWSE:
         if (down & KEY_UP)   { if (g_top > 0) --g_top; return; }
         if (down & KEY_DOWN) { if (g_top + 1 < g_doc.count) ++g_top; return; }
+        /* Y = 重读最新 HTML（文件被改写 / 又做出新的时，不必切走再切回来） */
+        if (down & KEY_Y)    { dockui_browse_latest(); return; }
         if (down & KEY_A)    { g_panel = PANEL_BROWSE; return; }
         break;
 
@@ -2215,7 +2709,7 @@ bool dockui_ime_active(void)
  *   —— 3DS 的系统键盘**没有中文拼音页**（SWKBD_TYPE_WESTERN 还会在日版
  *   机器上关掉假名输入），所以中文只能靠我们自己的 ime 引擎。
  *   宿主屏想收自己的缓冲时，先 ime_bind() 再 open。 */
-void dockui_ime_open(void)
+void dockui_ime_open_mode(int mode)
 {
     ime_reset();
     g_cpage = 0;
@@ -2224,6 +2718,16 @@ void dockui_ime_open(void)
     /* 上一次会话可能留了一个没被取走的"发送"登记。
      * 不清的话，这次刚打开键盘就会自己发一条 —— 而且那条是上一轮的文字。 */
     g_send_req = false;
+    g_sys_req = false;
+    g_ime_mode = (mode == DOCKUI_IME_MODE_EN) ? IME_MODE_EN : IME_MODE_ZH;
+    /* 光标接在已有文字末尾（从打了一半的句子继续打） */
+    g_cur = strlen(ime_buf(NULL));
+    ime_cur_clamp();
+}
+
+void dockui_ime_open(void)
+{
+    dockui_ime_open_mode(DOCKUI_IME_MODE_ZH);
 }
 
 void dockui_ime_close(void)
@@ -2231,6 +2735,7 @@ void dockui_ime_close(void)
     g_ime = false;
     g_ime_sendable = false;
     g_send_req = false;
+    g_sys_req = false;
     /* 清掉"刚刚按过哪一格"：留着的话下次打开键盘会先闪一下，
      * 看起来像自己按到了什么。 */
     g_ime_hit_id = -1;

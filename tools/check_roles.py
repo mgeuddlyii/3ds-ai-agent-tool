@@ -7,11 +7,20 @@
    角色是否严格交替**。当年 400 的成因（连续两条 user）就属于这一类，
    改坏了同样会在这里现形。
 
+★★ 2026-12-18：复刻从"先拼 dict 再 json.dumps"改成**逐字节**复刻
+   （与 C 里那几处 snprintf 一一对应，连收尾那段 `"}],"stream":true}` 都在）。
+   旧写法在 dict 层拼装，于是"多写/少写一个引号"这类**字节层**的错它永远
+   看不见：12-07~12-18 的那条 400（`…动作。""}],"stream":true}`，
+   escape 之后多补了一个收尾引号）就这样从它眼皮底下溜过去了。
+   现在末尾多一个引号，json.loads 会当场抛错。
+
 复刻的对应关系：
   · ctx_pick_start  —— 省略（只影响从哪条开始，不影响角色归并的规则）
   · 首条 assistant  —— 丢掉
   · 同角色相邻      —— 合并进上一条，用两个换行分隔
   · 延迟闭合        —— 闭合推到"下一条角色不同"或循环结束
+  · 第 3 段 else    —— **只写** 头 + 转义后的 user_text；收尾的 `"` 由
+                       最终那段 `"}]…` 统一给（这里再写一个就是 400）
 
 用法：python tools/check_roles.py
 """
@@ -23,19 +32,43 @@ FAIL = []
 RUN = 0
 
 
+def _esc(s):
+    """复刻 escape_into()：只转义会让 JSON 非法的字符，非 ASCII 原样发。"""
+    out = bytearray()
+    for ch in s:
+        if ch == '"':
+            out += b'\\"'
+        elif ch == "\\":
+            out += b"\\\\"
+        elif ch == "\n":
+            out += b"\\n"
+        elif ch == "\r":
+            out += b"\\r"
+        elif ch == "\t":
+            out += b"\\t"
+        elif ord(ch) < 0x20:
+            out += ("\\u%04x" % ord(ch)).encode()
+        else:
+            out += ch.encode("utf-8")
+    return bytes(out)
+
+
 def build(hist, user_text, sys_text="SYSTEM"):
-    """复刻 build_request 的拼装：前缀(system) + 历史 + 本次这句。
+    """逐字节复刻 build_request()：前缀(system) + 历史 + 本次这句 + 收尾。
 
     返回 (msgs, dropped)。dropped 是被**故意丢掉**的内容
     （开头那条 assistant），校验"内容不许凭空消失"时要排除它们。
     """
-    msgs = []
-    dropped = []
-    if sys_text:
-        msgs.append({"role": "system", "content": sys_text})
-
+    out = bytearray()
+    out += b'{"model":"m","max_tokens":1,"messages":['
+    first = True
+    open_ = False        # 当前这条的 JSON 字符串还没闭合（复刻里的"延迟闭合"）
     prev = None          # 上一条写出去的 role
-    open_ = False        # 当前这条还没闭合（复刻里表现为"末尾那条可续写"）
+    dropped = []
+
+    if sys_text:
+        out += b'{"role":"system","content":"' + _esc(sys_text) + b'"}'
+        first = False
 
     for mine, text in hist:
         role = "user" if mine else "assistant"
@@ -45,33 +78,49 @@ def build(hist, user_text, sys_text="SYSTEM"):
             continue
 
         if role == prev and open_:
-            msgs[-1]["content"] += "\n\n" + text
+            out += b"\\n\\n" + _esc(text)
             continue
 
-        msgs.append({"role": role, "content": text})
+        if open_:
+            out += b'"}'                  # 上一条到此为止
+            open_ = False
+
+        out += (b"" if first else b",")
+        out += ('{"role":"%s","content":"' % role).encode()
+        out += _esc(text)
+        first = False
         prev = role
         open_ = True
 
-    # ★ 本次这句同样参与归并：历史末尾是 user 时并进去，而不是另开一条
+    # 本次这句同样参与归并：历史末尾是 user 时并进去，而不是另开一条
     if prev == "user" and open_:
-        msgs[-1]["content"] += "\n\n" + user_text
+        out += b"\\n\\n" + _esc(user_text)
     else:
-        msgs.append({"role": "user", "content": user_text})
+        if open_:
+            out += b'"}'                  # 上一条到此为止
+        out += (b"" if first else b",")
+        out += b'{"role":"user","content":"'
+        out += _esc(user_text)
+        # ⚠️ 这里**不许**再补一个 `"` —— 收尾的 `"}` 在下面那一句里写
 
-    return msgs, dropped
+    # 最终收尾（C 里那句 snprintf）：字符串的 `"` + 消息对象的 `}` + 数组 + stream
+    out += b'"}],"stream":true}'
+
+    doc = json.loads(bytes(out))          # 多/少一个引号，在这里当场炸
+    return doc["messages"], dropped
 
 
 def check(name, hist, user_text="NOW", sys_text="SYSTEM"):
     global RUN
     RUN += 1
-    msgs, dropped = build(hist, user_text, sys_text)
 
-    # 1) 必须能序列化成合法 JSON（结构没坏）
+    # 1) 拼出来的**字节**必须是合法 JSON。
+    #    build() 里 json.loads 一抛错就是"字节层写坏了"（多/少引号、漏逗号…），
+    #    记成 FAIL 而不是让脚本崩掉 —— 崩掉只能看见第一条。
     try:
-        blob = json.dumps(msgs, ensure_ascii=False)
-        json.loads(blob)
+        msgs, dropped = build(hist, user_text, sys_text)
     except Exception as e:                       # noqa: BLE001
-        FAIL.append(f"{name}: JSON 坏 -> {e}")
+        FAIL.append(f"{name}: 请求体不是合法 JSON -> {e}")
         return
 
     body = [m for m in msgs if m["role"] != "system"]
@@ -143,6 +192,26 @@ def main():
 
     # 开头就是 assistant、而且全是 assistant
     check("全 assistant", [(False, "B"), (False, "D")])
+
+    # ★★ 2026-12-18：历史收在 assistant —— **正常对话的绝大多数轮次**都这样。
+    #    旧复刻看不到这条，因为它在 dict 层拼；换成逐字节之后，第 3 段
+    #    else 分支里多补一个收尾引号就会在这里炸（真机 400 的原样）。
+    check("历史收在 assistant（最常见）",
+          [(True, "问题一"), (False, "回答一")], user_text="问题二")
+    check("历史收在 assistant + 中文引号",
+          [(True, "在吗"), (False, '他说"能"')], user_text="那现在呢？")
+
+    # ★ 真机 400 原样（2026-12-18 18:30，0.99.12 自动续跑那一轮）：
+    #   messages[0]=system，[1..8] 是归并后的历史，[9] 是本次自动继续那句。
+    #   这一次是 else 分支（历史收在 assistant）→ 多写了一个 `"`。"""
+    check("真机 400（0.99.12 自动续跑）",
+          [(True, "帮我去网上搜索一个好玩的3ds游戏"),
+           (False, "给你找一个 Apotris"), (False, "[act] 没成"),
+           (False, "上一步没成。"), (True, "继续任务。"),
+           (False, "回收站那条路作废了"), (True, "你可以越过沙箱"),
+           (False, "这件事我做不到"), (True, "创建txt"), (True, "重是"),
+           (True, "现在状态怎么样？"), (False, "这个能做，沙箱主目录就是 out/")],
+          user_text="（自动继续）上一步动作已完成，结果在上面的系统说明里。请接着完成任务，不要重复同一个动作。")
 
     if FAIL:
         print("FAIL")

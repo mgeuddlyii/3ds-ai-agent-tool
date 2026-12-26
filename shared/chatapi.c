@@ -43,8 +43,9 @@
  * 不算负担；而**发不出消息**是致命的。 */
 #define REQ_BUF  (40 * 1024)
 
-/* 非流式响应缓冲。8KB 对语音/长回复够用了 */
-#define RESP_BUF 8192
+/* 非流式响应缓冲。★ 2026-12-18：8KB → 32KB（回复上限涨到 12KB 了，
+ * 非流式一整条 JSON 里还带正文+思考+壳，8KB 会把长回复截在半路） */
+#define RESP_BUF (32 * 1024)
 
 /* 流式读取步长 —— 这个数字是流式的**命门**，不是随便拍的。
  *
@@ -155,16 +156,34 @@ static size_t escape_into(char *dst, size_t cap, size_t o, const char *src)
  */
 static const char *thinking_json(const ProviderDef *p, int level)
 {
-    static const char *const EFF[4] = { NULL, "low", "medium", "high" };
+    /* 四档（关/低/中/高）在各家的**真实取值**不一样，绝不能共用一张表。
+     *
+     * ★★ 2026-12-18（用户当场追问"开到高，真的调到最高了吗？"）：
+     *   原来四家用的是同一张 {low, medium, high} —— 而 DeepSeek 官方
+     *   「思考模式」文档写的取值是 **low / high / max**（medium、xhigh
+     *   只是兼容别名：medium→high、xhigh→max；minimal→low、ultra→max）。
+     *   于是"高"发出去的是 "high"，正好等于**默认档**（默认 effort 就是
+     *   high），"max" 从来没发过 —— 旋钮拧到头拿到的还是中档的思考量；
+     *   而"中"发的 medium 也被服务端映射回 high，等于"中"和"高"同一档。
+     *   这就是用户感觉的"思考这么弱"。
+     *
+     *   现在按家分表，每一档都是官方文档里的合法取值：
+     *     DeepSeek / 方舟  低 low / 中 high  / 高 max    （文档无 medium 档）
+     *     Qwen（百炼）     低 low / 中 medium / 高 xhigh （文档：low/medium/xhigh）
+     *     OpenAI 标准      低 low / 中 medium / 高 high  */
+    static const char *const EFF_STD[4]  = { NULL, "low", "medium", "high"  };
+    static const char *const EFF_DS[4]   = { NULL, "low", "high",   "max"   };
+    static const char *const EFF_QWEN[4] = { NULL, "low", "medium", "xhigh" };
     static char buf[128];
     const char *eff;
+    int         lv = level > 3 ? 3 : (level < 0 ? 0 : level);
 
     /* UNKNOWN（未查证）也**一个参数都不发**：猜错就是 400，而用户看不出
      * 是自己多点了那个旋钮造成的。表里既然没查到，就别赌。 */
     if (!p || p->think == PROVIDER_THINK_NONE || p->think == PROVIDER_THINK_UNKNOWN)
         return "";
 
-    if (level <= 0) {
+    if (lv <= 0) {
         switch (p->think) {
         case PROVIDER_THINK_TYPE_EFFORT:
             return ",\"thinking\":{\"type\":\"disabled\"}";
@@ -175,19 +194,20 @@ static const char *thinking_json(const ProviderDef *p, int level)
         }
     }
 
-    eff = EFF[level > 3 ? 3 : level];
     switch (p->think) {
     case PROVIDER_THINK_EFFORT:
-        snprintf(buf, sizeof buf, ",\"reasoning_effort\":\"%s\"", eff);
+        snprintf(buf, sizeof buf, ",\"reasoning_effort\":\"%s\"",
+                 EFF_STD[lv]);
         return buf;
     case PROVIDER_THINK_TYPE_EFFORT:
         snprintf(buf, sizeof buf,
                  ",\"thinking\":{\"type\":\"enabled\"}"
-                 ",\"reasoning_effort\":\"%s\"", eff);
+                 ",\"reasoning_effort\":\"%s\"", EFF_DS[lv]);
         return buf;
     case PROVIDER_THINK_ENABLE_EFFORT:
         snprintf(buf, sizeof buf,
-                 ",\"enable_thinking\":true,\"reasoning_effort\":\"%s\"", eff);
+                 ",\"enable_thinking\":true,\"reasoning_effort\":\"%s\"",
+                 EFF_QWEN[lv]);
         return buf;
     default:
         return "";
@@ -415,7 +435,20 @@ static void build_request(const ProviderDef *p, const char *model,
         if (o >= sizeof req_body)
             o = sizeof req_body - 1;
         o = escape_into(req_body, sizeof req_body, o, user_text);
-        o += (size_t)snprintf(req_body + o, sizeof req_body - o, "\"");
+        /* ★★ 2026-12-18：这里**不许**再补一个收尾的引号。
+         *
+         *   这一支（历史末尾是 assistant —— 正常对话的绝大多数轮次）原来在
+         *   escape_into 之后多写了一个 `"`，下面那句统一收尾又写 `"}`，
+         *   发出去就是 `…不要重复同一个动作。""}],"stream":true}` —— 多一个引号。
+         *   服务端（serde_json）报的正是：
+         *     Failed to parse the request body as JSON: messages[N]:
+         *     expected `,` or `}` at line 1 column …（N = 最后一条）
+         *   而走合并分支（历史末尾是 user，即上一轮失败过）时不多写这一下，
+         *   于是"失败一次之后反而能发出去、成功一次之后再发必 400"——
+         *   这现象把定位往网络/服务商上带偏了很久。
+         *
+         *   234a2b1 把闭合改成"延后到下面统一做"时漏删了老代码里的这一句。
+         *   收尾只归下面那个 snprintf：字符串的 `"` 和消息的 `}` 都在它手里。 */
     }
 
     snprintf(req_body + (o < sizeof req_body ? o : sizeof req_body - 1),
@@ -911,13 +944,23 @@ static bool demo_answer(const char *user_text, const ChatCtx *ctx,
             /* 说"下载并安装"就走**串联**（install=1），目标是真产物
              * AIConsole.3dsx（5.4MB，摘要固定）—— 这样验收能证明
              * "下完真的装上了"，而不只是"下下来了"。 */
-            if (strstr(user_text, "安装"))
-                snprintf(dst + used, cap - used,
-                         "\n[[ACT:file.fetch url=%s sha256=%s install=1]][[/ACT]]",
-                         "https://acrachongkong.oss-cn-hongkong.aliyuncs.com"
-                         "/aiconsole/stable/AIConsole.3dsx",
-                         "8813fde3aaabf5849208047c4331a8af744b65237db822f2f0847601f2655f51");
-            else
+            if (strstr(user_text, "安装")) {
+                /* 2026-12-20 加：带"游戏 / ROM / cia"的走 .cia（ROM 主线），
+                 * 其余照旧 .3dsx。.cia 不给摘要（每个版本都会变，写死会过期）。 */
+                if (strstr(user_text, "游戏") || strstr(user_text, "rom")
+                    || strstr(user_text, "ROM") || strstr(user_text, "cia")
+                    || strstr(user_text, "CIA"))
+                    snprintf(dst + used, cap - used,
+                             "\n[[ACT:file.fetch url=%s install=1]][[/ACT]]",
+                             "https://acrachongkong.oss-cn-hongkong.aliyuncs.com"
+                             "/aiconsole/stable/AIConsole.cia");
+                else
+                    snprintf(dst + used, cap - used,
+                             "\n[[ACT:file.fetch url=%s sha256=%s install=1]][[/ACT]]",
+                             "https://acrachongkong.oss-cn-hongkong.aliyuncs.com"
+                             "/aiconsole/stable/AIConsole.3dsx",
+                             "8813fde3aaabf5849208047c4331a8af744b65237db822f2f0847601f2655f51");
+            } else
                 snprintf(dst + used, cap - used,
                          "\n[[ACT:file.fetch url=%s]][[/ACT]]",
                          "https://acrachongkong.oss-cn-hongkong.aliyuncs.com"
@@ -1169,7 +1212,9 @@ static size_t sink_peek(const char *data, size_t len, void *user)
  *
  * 界面上"发出去之后就不能滚动、看着像卡死"的根因就在这条链上：
  * 一次聊天请求阻塞主循环几十秒，`hidScanInput()` 一次都不跑。
- * 传输层给了 `on_tick`（curl 的 progress 回调，**没数据时也会调**），
+ * 传输层给了 `on_tick`（2026-12-18 起由 httpx 的 multi 轮询驱动，~20ms
+ * 一次；此前挂 curl 进度回调，没数据时最慢一秒才喊一次 —— 按键按一下
+ * 只有 ~100ms，多半正好被漏掉），
  * 这里把它转成一个"由界面注册"的函数指针 —— 这样 chatapi 不用知道
  * 摇杆、渲染、取消这些东西，界面也不用把回调塞进每一条请求。
  *
@@ -1232,8 +1277,16 @@ static bool open_and_send(const ProviderDef *p, const char *model,
     req.post        = req_body;
     req.headers     = headers;
     /* 非流式给 60 秒（够模型想完一整段），流式给 120 秒 ——
-     * 长回答是一边想一边吐，整条连接活得比非流式久。 */
+     * 长回答是一边想一边吐，整条连接活得比非流式久。
+     * ★ 2026-12-18：开了思考再按档位加时间 —— "高"现在是 max 档，
+     *   max_tokens 也抬到了 6000+（见 sc_chat 的 reply_max_tokens），
+     *   推理+正文慢慢吐可能超过两分钟，120 秒会把连接半路掐断。
+     *   等待期间有 20ms 心跳（秒表在走、B 能停），多等一会儿是看得见的。 */
     req.timeout_s   = stream ? 120 : 60;
+    if (thinking > 0) {
+        int lv = thinking > 3 ? 3 : thinking;
+        req.timeout_s += stream ? (long)lv * 60 : (long)lv * 30;
+    }
     req.follow      = false;
     req.add_cookies = false;
     /* 不进池：SSE 一条连接要占几十秒，留着它等于把池子锁死

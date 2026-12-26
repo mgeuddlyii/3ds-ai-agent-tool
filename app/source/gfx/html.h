@@ -17,10 +17,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* 一页文档的容量。128 行 x 200 字节 ≈ 25KB，够放一份更新说明；
- * 真不够的话，应该拆文档，而不是把这个数往上调 —— 3DS 内存不宽裕。 */
-#define HTML_MAX_LINES 128
-#define HTML_TEXT_MAX  200
+/* 一页文档的容量。
+ *
+ * ★ 2026-12-18：128 行 x 200 字节 → 192 行 x 512 字节。
+ *   原来按"更新说明"那种短行估的；现在「浏览」格要打开 AI 做出来的
+ *   HTML 小页面（file.write 上限 8192 字节）：一段正文几十个汉字，
+ *   200 字节会把句子截在半路（还没折行、没有任何提示），192 行才够
+ *   装下一页面里那些 <p>/<li>/<button> 折出来的行。两份静态实例
+ *   （sc_dock / sc_viewer）加起来约 200KB，这台机器还有的是。 */
+#define HTML_MAX_LINES 192
+#define HTML_TEXT_MAX  512
 
 typedef enum {
     HL_TEXT = 0,

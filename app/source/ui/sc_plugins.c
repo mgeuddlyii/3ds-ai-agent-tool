@@ -35,13 +35,20 @@
 
 #include "app.h"
 #include "keystore.h"      /* 「用哪把 Key」那一行要在已添加的 Key 之间切 */
+#include "dock_ui.h"        /* dockui_edit_*：AI 设置页用自绘键盘 */
+#include "plugin_agent_bin.h"    /* 内嵌内置插件：plugin/agent/agent.3gx */
+#include "plugin_translate_bin.h" /* 内嵌内置插件：plugin/translate/translate.3gx */
 #include "screen.h"
 #include "uistr.h"
+#include "util.h"
 #include "widgets.h"
 
 /* 一次最多显示这么多条。插件实际就几个，不做滚动 ——
  * 做滚动要引入"焦点不动、视图动"的另一套状态，为了十几条不值得。 */
-#define PLUG_MAX 9
+/* 列表最上面固定占 2 行（Luma 加载器开关 + 内置 AI 操控员），
+ * 总行数 30+18+2 = 50px 起每行 20px：9 行正好放满下屏，所以文件最多 7 条。 */
+/* 列表前 3 行固定：加载器 + AI 操控员 + 翻译插件；文件最多 6 条 → 9 行放满下屏 */
+#define PLUG_MAX 6
 #define PLUG_DIR "sdmc:/luma/plugins"
 #define PLUG_NAME 48
 #define PLUG_INI "sdmc:/3ds/aiconsole/plugin.ini"
@@ -56,14 +63,25 @@ typedef struct {
 static PlugItem g_it[PLUG_MAX];
 static int      g_n;
 static int      g_sel;
-static char     g_msg[96];
+static int      g_loader = -1;   /* Luma 加载器：1 开 / 0 关 / -1 读不到 config.ini */
+static int      g_def_kind = -1; /* default.3gx：-1 无 / 0 外部 / 1 AI操控员 / 2 翻译插件 */
+static char     g_msg[128];
+static int      g_bplug;         /* 内置插件详情：0=AI操控员 1=翻译插件 */
+static int      g_help_which;    /* 说明页：0=翻译 1=AI操控员 */
+static bool     g_cfg_bdet;      /* 设置页从内置详情进来（B 回 PM_BDET） */
+static int      g_edit_row = -1;
+static char     g_ebuf[720];     /* 编辑缓冲（提交后才写回字段/文件） */
+static char     g_a_model[64], g_a_base[160], g_a_task[700];
 
 /* ---- 子页状态 -------------------------------------------------------- */
 #define PM_LIST    0
-#define PM_DETAIL  1
-#define PM_CFG     2
+#define PM_DETAIL  1   /* 外部文件详情（luma/plugins 下的文件） */
+#define PM_CFG     2   /* 翻译插件设置（plugin.ini） */
 #define PM_HELP    3
 #define PM_INSTALL 4
+#define PM_BDET    5   /* 内置插件详情（AI操控员 / 翻译插件） */
+#define PM_ACFG    6   /* AI 操控员设置（agent.ini + agent_task.txt） */
+#define ACFG_ROWS  3
 
 #define DETAIL_ROWS 4
 /* 9 行：用哪把 Key / 模型 / 显示屏 / 位置 / 宽度 / 高度 / 背板深浅 /
@@ -119,21 +137,33 @@ static const char *const k_help[] = {
     NULL,
 };
 
+static const char *const k_help_agent[] = {
+    "快捷键 L+R+SELECT 开关 AI 操控（全局）。",
+    "每步：截上下屏 → 视觉模型 → 注入按键。",
+    "",
+    "任务文本、模型、接口都在「设置」里改。",
+    "设置存在 agent.ini / agent_task.txt，",
+    "和翻译插件的 plugin.ini 完全分开。",
+    "",
+    "模型回 done:true 时自动停止。",
+    "日志：3ds/aiconsole/agent.log",
+    NULL,
+};
+
 static const char *const k_install[] = {
-    "1. 把 .3gx 放到卡上：",
-    "   luma/plugins/<TitleID>/名字.3gx",
-    "   （对所有游戏生效就放 luma/plugins/）",
+    "1. 列表最上面一行：X 开关 Luma 加载器",
+    "   （写 luma/config.ini，重启后生效）",
     "",
-    "2. 开机进 Rosalina：L + 下 + SELECT",
-    "   打开 Plugin Loader 开关",
+    "2. 第二行：按 A 安装内置 AI 操控员",
+    "   也可手动放 .3gx 到 luma/plugins/<TID>/",
+    "   或 luma/plugins/（对所有游戏生效）",
     "",
-    "3. 回到这一页，确认对应插件是 ON",
-    "",
-    "4. 进游戏按快捷键，面板出现即成功",
+    "3. 重启后进游戏按插件快捷键",
     "",
     "加载成功时开机 logo 会闪一下颜色。",
     NULL,
 };
+
 
 static bool ends_with(const char *s, const char *suf)
 {
@@ -166,6 +196,236 @@ static bool is_plug(const char *name)
     return ends_with(name, ".3gx") || ends_with(name, ".3gx.off");
 }
 
+/* ---- 内置插件（AI 操控员）与 Luma 插件加载器 ---------------------------
+ *
+ * 用户要求：插件也在这个软件里统一安装/管理，不必再开 Rosalina 菜单。
+ * 两件事都能在 3DS 上直接做：
+ *   ① 插件文件就是 luma/plugins/default.3gx（Luma 规则：先找
+ *      luma/plugins/<TID>/，没有才用根目录 default.3gx）。
+ *      二进制在构建期内嵌（plugin_agent_bin.h，出自 plugin/agent/agent.3gx）。
+ *   ② 加载器开关住在 sdmc:/luma/config.ini 的 [rosalina] 段：
+ *      plugin_loader_enabled = 1/0（Luma 源码 config_template.ini 原文）。
+ *      改完要**重启**才生效 —— 页面上必须说清，否则用户以为按了没反应。 */
+#define LUMA_CFG     "sdmc:/luma/config.ini"
+#define AGENT_PATH   "sdmc:/luma/plugins/default.3gx"
+#define AGENT_BACKUP "sdmc:/luma/plugins/default.3gx.off"
+#define AGENT_TASK   "sdmc:/3ds/aiconsole/agent_task.txt"
+#define AGENT_MAGIC  "AIConsole-agent-plugin/"
+#define TRANSLATE_MAGIC "AIConsole-plugin/"
+#define AGENT_INI    "sdmc:/3ds/aiconsole/agent.ini"
+
+static bool file_exists(const char *p)
+{
+    FILE *f = fopen(p, "rb");
+
+    if (!f)
+        return false;
+    fclose(f);
+    return true;
+}
+
+/* 按插件里的唯一标记串认文件身份（agent / translate / 外部）。 */
+static bool file_has_magic(const char *path, const char *magic)
+{
+    const size_t ml = strlen(magic);
+    char   buf[2048];
+    FILE  *f;
+    size_t carry = 0, n;
+
+    f = fopen(path, "rb");
+    if (!f)
+        return false;
+    while ((n = fread(buf + carry, 1, sizeof buf - carry, f)) > 0) {
+        size_t total = carry + n;
+
+        for (size_t i = 0; i + ml <= total; ++i)
+            if (memcmp(buf + i, magic, ml) == 0) {
+                fclose(f);
+                return true;
+            }
+        carry = (total >= ml - 1) ? ml - 1 : total;
+        memmove(buf, buf + total - carry, carry);
+    }
+    fclose(f);
+    return false;
+}
+
+/* default.3gx 是谁：-1 没有 / 0 外部 / 1 AI操控员 / 2 翻译插件 */
+static int default_kind(void)
+{
+    if (!file_exists(AGENT_PATH))
+        return -1;
+    if (file_has_magic(AGENT_PATH, AGENT_MAGIC))
+        return 1;
+    if (file_has_magic(AGENT_PATH, TRANSLATE_MAGIC))
+        return 2;
+    return 0;
+}
+
+/* 读 config.ini 的 [rosalina] plugin_loader_enabled：1 / 0；-1 = 读不到文件。
+ * （文件在但没这个键 → 0：Luma 自己的默认就是关。） */
+static int luma_loader_read(void)
+{
+    FILE *f = fopen(LUMA_CFG, "r");
+    char  line[256];
+    int   sec = 0, val = 0;
+
+    if (!f)
+        return -1;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+
+        while (*s == ' ' || *s == '\t')
+            ++s;
+        if (*s == '[') {
+            sec = (strncmp(s, "[rosalina]", 10) == 0 &&
+                   (s[10] == ']' || s[10] == ' ' || s[10] == '\t' ||
+                    s[10] == '\r' || s[10] == '\n' || s[10] == '\0'));
+            continue;
+        }
+        if (!sec || *s == ';' || *s == '#' || *s == '\r' || *s == '\n' || !*s)
+            continue;
+        if (strncmp(s, "plugin_loader_enabled", 21) == 0) {
+            char *r = s + 21;
+
+            while (*r == ' ' || *r == '\t')
+                ++r;
+            if (*r == '=') {
+                ++r;
+                while (*r == ' ' || *r == '\t')
+                    ++r;
+                val = atoi(r) ? 1 : 0;
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return val;
+}
+
+/* 写 config.ini 的 plugin_loader_enabled：**只改这一处**，其余字节原样保留
+ * （注释、别的段、换行符都不动 —— Luma 的配置里还有一堆用户的设置）。
+ * 写前留备份 luma_config.bak；先写 .tmp 再替换，替换失败退回直接覆盖。 */
+static bool luma_loader_write(int on)
+{
+    static char in[16384];
+    static char out[16896];
+    FILE *f;
+    size_t n, o = 0;
+    const char *p;
+    int in_sec = 0, done = 0, sec_seen = 0;
+
+    f = fopen(LUMA_CFG, "rb");
+    if (!f)
+        return false;
+    n = fread(in, 1, sizeof in - 1, f);
+    fclose(f);
+    if (n == 0 || n >= sizeof in - 1)
+        return false;
+    in[n] = '\0';
+
+    f = fopen("sdmc:/3ds/aiconsole/luma_config.bak", "wb");
+    if (f) {
+        fwrite(in, 1, n, f);
+        fclose(f);
+    }
+
+    p = in;
+    while (*p) {
+        const char *ls = p;
+        const char *le = strchr(p, '\n');
+        size_t ll = le ? (size_t)(le - p + 1) : strlen(p);
+        const char *q = ls;
+        size_t qlen;
+        const char *eol = (ll >= 2 && ls[ll - 2] == '\r' && ls[ll - 1] == '\n') ? "\r\n" : "\n";
+
+        p += ll;
+        while (q < ls + ll && (*q == ' ' || *q == '\t'))
+            ++q;
+        qlen = (size_t)((ls + ll) - q);
+        while (qlen > 0 && (q[qlen - 1] == '\n' || q[qlen - 1] == '\r'))
+            --qlen;
+
+        if (qlen > 0 && q[0] == '[') {
+            if (in_sec && !done) {
+                char add[48];
+                int  al = snprintf(add, sizeof add, "plugin_loader_enabled = %d%s", on, eol);
+
+                if (o + (size_t)al >= sizeof out)
+                    return false;
+                memcpy(out + o, add, (size_t)al);
+                o += (size_t)al;
+                done = 1;
+            }
+            in_sec = (strncmp(q, "[rosalina]", 10) == 0 &&
+                      (qlen == 10 || q[10] == ' ' || q[10] == '\t' || q[10] == ';'));
+            if (in_sec)
+                sec_seen = 1;
+            if (o + ll >= sizeof out)
+                return false;
+            memcpy(out + o, ls, ll);
+            o += ll;
+            continue;
+        }
+        if (in_sec && !done && qlen >= 21 &&
+            strncmp(q, "plugin_loader_enabled", 21) == 0) {
+            const char *r = q + 21;
+
+            while (*r == ' ' || *r == '\t')
+                ++r;
+            if (*r == '=') {
+                char add[48];
+                int  al = snprintf(add, sizeof add, "plugin_loader_enabled = %d%s", on, eol);
+
+                if (o + (size_t)al >= sizeof out)
+                    return false;
+                memcpy(out + o, add, (size_t)al);
+                o += (size_t)al;
+                done = 1;
+                continue;
+            }
+        }
+        if (o + ll >= sizeof out)
+            return false;
+        memcpy(out + o, ls, ll);
+        o += ll;
+    }
+    if (!done) {
+        char add[80];
+        int  al;
+
+        if (in_sec || sec_seen)
+            al = snprintf(add, sizeof add, "%splugin_loader_enabled = %d\n",
+                          (o > 0 && out[o - 1] != '\n') ? "\n" : "", on);
+        else
+            al = snprintf(add, sizeof add, "\n[rosalina]\nplugin_loader_enabled = %d\n", on);
+        if (o + (size_t)al >= sizeof out)
+            return false;
+        memcpy(out + o, add, (size_t)al);
+        o += (size_t)al;
+    }
+
+    {
+        const char *tmp = "sdmc:/luma/config.ini.tmp";
+        FILE *tf = fopen(tmp, "wb");
+
+        if (tf) {
+            fwrite(out, 1, o, tf);
+            fclose(tf);
+            remove(LUMA_CFG);
+            if (rename(tmp, LUMA_CFG) == 0)
+                return true;
+            remove(tmp);
+        }
+        f = fopen(LUMA_CFG, "wb");
+        if (!f)
+            return false;
+        fwrite(out, 1, o, f);
+        fclose(f);
+        return true;
+    }
+}
+
 /* 扫两级：plugins/ 下的文件（全局）+ plugins/<TID>/ 下的文件（按游戏）。 */
 static void scan_plugins(void)
 {
@@ -173,9 +433,14 @@ static void scan_plugins(void)
     struct dirent *e;
 
     g_n = 0;
+    g_loader   = luma_loader_read();
+    g_def_kind = default_kind();
     d = opendir(PLUG_DIR);
-    if (!d)
+    if (!d) {
+        if (g_sel > 2)
+            g_sel = 0;
         return;
+    }
 
     while ((e = readdir(d)) != NULL && g_n < PLUG_MAX) {
         char rel[PLUG_NAME];
@@ -184,6 +449,10 @@ static void scan_plugins(void)
             continue;
 
         if (is_plug(e->d_name)) {
+            /* 根目录 default.3gx 由两行内置插件代表，不重复列；
+             * default.3gx.off（安装内置时把外部旧的改名留档）保留可恢复。 */
+            if (!strcmp(e->d_name, "default.3gx"))
+                continue;
             add_one(e->d_name, e->d_name, true);
             continue;
         }
@@ -215,14 +484,178 @@ static void scan_plugins(void)
     }
     closedir(d);
 
-    if (g_sel >= g_n)
-        g_sel = (g_n > 0) ? g_n - 1 : 0;
+    if (g_sel >= 3 + g_n)
+        g_sel = 3 + g_n - 1;
 }
 
-/* ---- plugin.ini 读写 -------------------------------------------------
- *
- * 为什么不让插件自己写、这里只读：用户要求"设置必须在软件里改"，
- * 所以写入口在这一页。插件那边删掉了设置页，只保留读取。
+/* 切 Luma 加载器开关（写 config.ini；重启生效）。 */
+static void toggle_loader(void)
+{
+    int cur = luma_loader_read();
+
+    if (cur < 0) {
+        snprintf(g_msg, sizeof g_msg, "%s", S(S1045));
+        app_status_set("%s", g_msg);
+        return;
+    }
+    if (!luma_loader_write(cur ? 0 : 1)) {
+        snprintf(g_msg, sizeof g_msg, "%s", S(S1045));
+        app_status_set("%s", g_msg);
+        return;
+    }
+    g_loader = luma_loader_read();
+    snprintf(g_msg, sizeof g_msg, "%s", g_loader ? S(S1043) : S(S1044));
+    app_status_set("%s", g_msg);
+    app_note("plugins: luma plugin_loader_enabled=%d", g_loader);
+}
+
+/* 内置插件：0=AI操控员 1=翻译插件（两者都内嵌）。Luma 的 default.3gx
+ * 只有一个槽 —— 启用一个会顶掉另一个：这就是"并行但不共存"的约束，
+ * 状态文字里直接说清楚，不靠用户猜。 */
+static const char *builtin_name(int b) { return b ? "翻译插件" : "AI 操控员"; }
+
+static void install_builtin(int b)
+{
+    const uint8_t *blob = b ? plugin_translate_3gx : plugin_agent_3gx;
+    size_t         sz   = b ? PLUGIN_TRANSLATE_3GX_SIZE : PLUGIN_AGENT_3GX_SIZE;
+    FILE  *f;
+    size_t w;
+    bool   moved = false;
+
+    util_mkdirs("sdmc:/luma/plugins");
+    util_mkdirs("sdmc:/3ds/aiconsole");
+
+    /* 现有 default.3gx 是外部插件（不是两个内置之一）→ 改名 .off 保留，不硬删 */
+    if (g_def_kind == 0) {
+        if (file_exists(AGENT_BACKUP)) {
+            snprintf(g_msg, sizeof g_msg, "%s", S(S1050));
+            app_status_set("%s", g_msg);
+            return;
+        }
+        if (rename(AGENT_PATH, AGENT_BACKUP) != 0) {
+            snprintf(g_msg, sizeof g_msg, "%s", S(S0886));
+            app_status_set("%s", g_msg);
+            return;
+        }
+        moved = true;
+    }
+
+    f = fopen(AGENT_PATH, "wb");
+    if (!f) {
+        snprintf(g_msg, sizeof g_msg, "%s", S(S1047));
+        app_status_set("%s", g_msg);
+        return;
+    }
+    w = fwrite(blob, 1, sz, f);
+    fclose(f);
+    if (w != sz) {
+        snprintf(g_msg, sizeof g_msg, "%s", S(S1047));
+        app_status_set("%s", g_msg);
+        return;
+    }
+
+    if (b == 0 && !file_exists(AGENT_TASK)) {
+        f = fopen(AGENT_TASK, "wb");
+        if (f) {
+            static const char sample[] =
+                "把主菜单选中的光标向右移动一格，完成后结束。\n";
+            fwrite(sample, 1, sizeof sample - 1, f);
+            fclose(f);
+        }
+    }
+
+    if (luma_loader_read() == 0)
+        luma_loader_write(1);
+
+    scan_plugins();
+    snprintf(g_msg, sizeof g_msg, "%s", moved ? S(S1048) : S(S1046));
+    app_status_set("%s", g_msg);
+    app_note("plugins: installed builtin %s (%u B)%s", builtin_name(b),
+             (unsigned)sz, moved ? " old->off" : "");
+}
+
+static void remove_builtin(int b)
+{
+    if (g_def_kind != b + 1)
+        return;
+    if (remove(AGENT_PATH) != 0) {
+        snprintf(g_msg, sizeof g_msg, "%s", S(S1047));
+        app_status_set("%s", g_msg);
+        return;
+    }
+    scan_plugins();
+    snprintf(g_msg, sizeof g_msg, "%s", S(S1051));
+    app_status_set("%s", g_msg);
+    app_note("plugins: removed builtin %s", builtin_name(b));
+}
+
+/* ---- AI 操控员设置（agent.ini + agent_task.txt）------------------------
+ * 与翻译插件的 plugin.ini 完全分开 —— 两个插件的设置不共用文件，不会冲突。 */
+static void agent_cfg_load(void)
+{
+    FILE *f;
+    char  line[256];
+
+    snprintf(g_a_model, sizeof g_a_model, "deepseek-flash");
+    snprintf(g_a_base,  sizeof g_a_base,  "https://api.deepseek.com");
+    f = fopen(AGENT_INI, "r");
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            char *s = line, *eq, *e;
+
+            while (*s == ' ' || *s == '\t') ++s;
+            if (*s == '#' || *s == '\n' || *s == '\r' || !*s) continue;
+            eq = strchr(s, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            e = eq + 1 + strlen(eq + 1);
+            while (e > eq + 1 && (e[-1] == '\n' || e[-1] == '\r' ||
+                                  e[-1] == ' ' || e[-1] == '\t'))
+                *--e = '\0';
+            if (!strcmp(s, "model") && eq[1])
+                snprintf(g_a_model, sizeof g_a_model, "%s", eq + 1);
+            else if (!strcmp(s, "base") && eq[1])
+                snprintf(g_a_base, sizeof g_a_base, "%s", eq + 1);
+        }
+        fclose(f);
+    }
+    g_a_task[0] = '\0';
+    f = fopen(AGENT_TASK, "rb");
+    if (f) {
+        size_t n = fread(g_a_task, 1, sizeof g_a_task - 1, f);
+        g_a_task[n] = '\0';
+        fclose(f);
+        while (n > 0 && (g_a_task[n - 1] == '\n' || g_a_task[n - 1] == '\r' ||
+                         g_a_task[n - 1] == ' ' || g_a_task[n - 1] == '\t'))
+            g_a_task[--n] = '\0';
+    }
+    if (!g_a_task[0])
+        snprintf(g_a_task, sizeof g_a_task,
+                 "把主菜单选中的光标向右移动一格，完成后结束。");
+}
+
+static void agent_cfg_save(void)
+{
+    FILE *f = fopen(AGENT_INI, "w");
+
+    if (f) {
+        fprintf(f, "# AI 操控员设置（在 更多→插件→AI 操控员→设置 里改）\n");
+        fprintf(f, "model=%s\n", g_a_model);
+        fprintf(f, "base=%s\n", g_a_base);
+        fclose(f);
+    }
+    f = fopen(AGENT_TASK, "wb");
+    if (f) {
+        fwrite(g_a_task, 1, strlen(g_a_task), f);
+        fputc('\n', f);
+        fclose(f);
+    }
+    snprintf(g_msg, sizeof g_msg, "%s", S(S1056));
+    app_status_set("%s", g_msg);
+    app_note("plugins: saved agent.ini model=%s base=%s", g_a_model, g_a_base);
+}
+
+/* ---- plugin.ini 读写（翻译插件的设置；与 AI 操控员的 agent.ini 分开）----
  *
  * 格式是极简 key=value（一行一个，# 开头是注释）—— 插件里没有 JSON
  * 解析器，也不该为了六个字段引一个。 */
@@ -289,8 +722,6 @@ static void pc_load(void)
         else if (!strcmp(line, "opacity"))      g_pc.opacity = atoi(v);
         else if (!strcmp(line, "trigger"))      g_pc.trigger = atoi(v);
         else if (!strcmp(line, "beta_pause"))   g_pc.beta_pause = atoi(v);
-        /* 认不出的键一律忽略：老版本文件里有 key=/model=/api_base=，
-         * 那些已经不用了，读到只当没看见，**不要**因此报错。 */
     }
     fclose(f);
     pc_clamp();
@@ -305,7 +736,7 @@ static void pc_save(void)
         app_status_set("%s", g_msg);
         return;
     }
-    fprintf(f, "# AIConsole 翻译插件设置（在 更多→插件→设置 里改）\n");
+    fprintf(f, "# AIConsole 翻译插件设置（在 更多→插件→翻译插件→设置 里改）\n");
     fprintf(f, "screen=%s\n",     g_pc.screen ? "top" : "bottom");
     fprintf(f, "anchor=%s\n",     k_anchor[g_pc.anchor]);
     fprintf(f, "cols=%d\n",       g_pc.cols);
@@ -337,18 +768,26 @@ static void plugins_enter(void)
 static void toggle(void)
 {
     char from[128], to[128];
+    int  pi = g_sel - 3;        /* 列表前三行是加载器 + 两个内置插件 */
 
-    if (g_n <= 0)
+    if (pi < 0 || pi >= g_n)
         return;
 
-    snprintf(from, sizeof from, "%s/%s", PLUG_DIR, g_it[g_sel].rel);
-    if (g_it[g_sel].on) {
+    snprintf(from, sizeof from, "%s/%s", PLUG_DIR, g_it[pi].rel);
+    if (g_it[pi].on) {
         /* 启用 → 禁用：加 .off */
         snprintf(to, sizeof to, "%s.off", from);
     } else {
         /* 禁用 → 启用：去掉 .off */
         size_t n = strlen(from);
         snprintf(to, sizeof to, "%.*s", (int)(n - 4), from);
+        /* 目标占着（比如 default.3gx 和另一个旧的 default.3gx.off 同时在）：
+         * 直接 rename 会盖掉正在用的那个，先拒并说清。 */
+        if (file_exists(to)) {
+            snprintf(g_msg, sizeof g_msg, "%s", S(S1050));
+            app_status_set("%s", g_msg);
+            return;
+        }
     }
 
     if (rename(from, to) != 0) {
@@ -407,7 +846,9 @@ static void render_top(void)
      * 讲的正是"进 Rosalina 打开 Plugin Loader"。如果教程自己也占着下屏，
      * 用户就得先记住步骤再切过去 —— 放在上屏才能一边看一边操作。 */
     if (g_mode == PM_HELP || g_mode == PM_INSTALL) {
-        const char *const *lines = (g_mode == PM_HELP) ? k_help : k_install;
+        const char *const *lines = (g_mode == PM_HELP)
+                                   ? (g_help_which ? k_help_agent : k_help)
+                                   : k_install;
         float y = (float)W_TOP_CONTENT_Y;
 
         for (int i = 0; lines[i] && y < 190.0f; ++i)
@@ -418,7 +859,7 @@ static void render_top(void)
         return;
     }
 
-    w_bot_header(S(S0881));
+    w_top_header(S(S0881), NULL);   /* 2026-12-27：顶屏 400 宽；w_bot_header 只铺 320 —— 色带缺一块 */
 
     /* 顶屏放"为什么需要 Rosalina"这一句 —— 它是这一页唯一会让用户
      * 困惑的地方：文件明明启用了，进游戏却没反应。 */
@@ -433,37 +874,50 @@ static void render_top(void)
 
 static void render_list(float x, float w, float y)
 {
-    if (g_n == 0) {
-        w_line(x, y, w, S(S0882), w_c(C_SLOT_MUTED));
-        return;
-    }
+    char line[96];
 
+    /* 第 0 行：Luma 插件加载器开关（写 luma/config.ini，重启生效） */
+    if (g_loader == 1)
+        snprintf(line, sizeof line, "%s", S(S1038));
+    else if (g_loader == 0)
+        snprintf(line, sizeof line, "%s", S(S1039));
+    else
+        snprintf(line, sizeof line, "%s", S(S1040));
+    y = card(x, y, w, line, g_sel == 0, g_sel == 0 ? w_c(C_SLOT_OK) : w_c(C_SLOT_FG));
+
+    /* 第 1、2 行：两个内置插件（A 进详情 → 安装/删除/设置） */
+    snprintf(line, sizeof line, "%s", S(g_def_kind == 1 ? S1052 : S1053));
+    y = card(x, y, w, line, g_sel == 1, g_sel == 1 ? w_c(C_SLOT_OK) : w_c(C_SLOT_FG));
+    snprintf(line, sizeof line, "%s", S(g_def_kind == 2 ? S1054 : S1055));
+    y = card(x, y, w, line, g_sel == 2, g_sel == 2 ? w_c(C_SLOT_OK) : w_c(C_SLOT_FG));
+
+    /* 其余是 luma/plugins 下的外部文件（状态放最前面，一列对齐好扫） */
     for (int i = 0; i < g_n; ++i) {
-        char line[96];
-
-        /* 状态放在最前面并用同样的宽度 —— 一列对齐比"读到句尾才知道状态"好扫。 */
         snprintf(line, sizeof line, "[%s] %s", g_it[i].on ? "ON " : "OFF",
                  g_it[i].label);
-        y = card(x, y, w, line, i == g_sel,
-                 i == g_sel ? w_c(C_SLOT_OK) : w_c(C_SLOT_FG));
-        if (y > 190.0f)
-            break;
+        y = card(x, y, w, line, g_sel == i + 3,
+                 g_sel == i + 3 ? w_c(C_SLOT_OK) : w_c(C_SLOT_FG));
     }
+    if (g_n == 0)
+        w_line(x, y, w, S(S0882), w_c(C_SLOT_MUTED));
 }
 
 static void render_detail(float x, float w, float y)
 {
     const char *rows[DETAIL_ROWS];
     char        buf[64];
+    int         pi = g_sel - 3;
 
-    snprintf(buf, sizeof buf, "启用状态    %s", g_it[g_sel].on ? "ON" : "OFF");
+    if (pi < 0 || pi >= g_n)
+        return;
+    snprintf(buf, sizeof buf, "启用状态    %s", g_it[pi].on ? "ON" : "OFF");
     rows[0] = buf;
     rows[1] = "设置        >";
     rows[2] = "说明        >";
     rows[3] = "安装教程    >";
 
     /* 标题：告诉用户当前在改哪个插件 */
-    y = w_line(x, y, w, g_it[g_sel].label, w_c(C_SLOT_MUTED));
+    y = w_line(x, y, w, g_it[pi].label, w_c(C_SLOT_MUTED));
     y += 6.0f;
 
     for (int i = 0; i < DETAIL_ROWS; ++i)
@@ -507,11 +961,54 @@ static void render_cfg(float x, float w, float y)
     }
 }
 
+static void render_bdetail(float x, float w, float y)
+{
+    char        b[96];
+    const char *rows[3];
+    int         act = (g_def_kind == g_bplug + 1);
+
+    y = w_line(x, y, w, builtin_name(g_bplug), w_c(C_SLOT_MUTED));
+    y += 6.0f;
+    snprintf(b, sizeof b, "全局启用   %s",
+             act ? "已启用（A 停用并删除）" : "未启用（A 安装）");
+    rows[0] = b;
+    rows[1] = "设置        >";
+    rows[2] = "说明        >";
+    for (int i = 0; i < 3; ++i)
+        y = card(x, y, w, rows[i], i == g_row,
+                 i == g_row ? w_c(C_SLOT_OK) : w_c(C_SLOT_FG));
+}
+
+static void render_acfg(float x, float w, float y)
+{
+    char        b[3][128];
+    const char *rows[3];
+
+    snprintf(b[0], sizeof b[0], "模型   %s", g_a_model);
+    snprintf(b[1], sizeof b[1], "接口   %.40s", g_a_base);
+    snprintf(b[2], sizeof b[2], "任务   %.36s", g_a_task[0] ? g_a_task : "(空)");
+    rows[0] = b[0];
+    rows[1] = b[1];
+    rows[2] = b[2];
+
+    y = w_line(x, y, w, "A 改，B 返回（改完即保存）", w_c(C_SLOT_MUTED));
+    y += 6.0f;
+    for (int i = 0; i < ACFG_ROWS; ++i)
+        y = card(x, y, w, rows[i], i == g_row,
+                 i == g_row ? w_c(C_SLOT_OK) : w_c(C_SLOT_FG));
+}
+
 static void render_bottom(void)
 {
     float y = (float)W_BOT_CONTENT_Y;
     const float x = (float)W_BOT_MARGIN;
     const float w = (float)W_BOT_USABLE;
+
+    /* 自绘键盘开着：整屏交给它（同 sc_keyedit 的做法） */
+    if (dockui_edit_active() || dockui_ime_active()) {
+        dockui_render_ime();
+        return;
+    }
 
     /* 说明 / 安装教程的正文在**上屏**，下屏只留一句"看上面"，
      * 免得用户在下屏找内容。 */
@@ -531,6 +1028,12 @@ static void render_bottom(void)
     case PM_CFG:
         render_cfg(x, w, y);
         break;
+    case PM_BDET:
+        render_bdetail(x, w, y);
+        break;
+    case PM_ACFG:
+        render_acfg(x, w, y);
+        break;
     default:
         render_list(x, w, y);
         break;
@@ -546,17 +1049,30 @@ static void render_bottom(void)
 
 static void handle_list(u32 down)
 {
+    int total = 3 + g_n;
+
     if (down & KEY_UP) {
         if (g_sel > 0) --g_sel;
         return;
     }
     if (down & KEY_DOWN) {
-        if (g_sel + 1 < g_n) ++g_sel;
+        if (g_sel + 1 < total) ++g_sel;
         return;
     }
     if (down & KEY_A) {
-        if (g_n > 0) {
-            g_mode = PM_DETAIL;      /* 不再直接切换，先进子页 */
+        if (g_sel == 0) {            /* Luma 加载器开关 */
+            toggle_loader();
+            return;
+        }
+        if (g_sel == 1 || g_sel == 2) {  /* 内置插件：进详情 */
+            g_bplug = g_sel - 1;
+            g_mode  = PM_BDET;
+            g_row   = 0;
+            g_msg[0] = '\0';
+            return;
+        }
+        if (g_sel - 3 < g_n) {
+            g_mode = PM_DETAIL;      /* 外部文件：进子页 */
             g_row  = 0;
             g_msg[0] = '\0';
         }
@@ -574,12 +1090,14 @@ static void handle_detail(u32 down)
     case 0:                       /* 启用/禁用 */
         toggle();
         break;
-    case 1:                       /* 设置 */
+    case 1:                       /* 设置（翻译 plugin.ini） */
+        g_cfg_bdet = false;
         pc_load();
         g_mode = PM_CFG;
         g_row  = 0;
         break;
     case 2:
+        g_help_which = 0;
         g_mode = PM_HELP;
         break;
     case 3:
@@ -588,6 +1106,84 @@ static void handle_detail(u32 down)
     default:
         break;
     }
+}
+
+/* ---- 内置插件详情（3 行：启用状态 / 设置 / 说明） ---- */
+static void handle_bdet(u32 down)
+{
+    if (down & KEY_UP)   { if (g_row > 0) --g_row; return; }
+    if (down & KEY_DOWN) { if (g_row + 1 < 3) ++g_row; return; }
+    if (!(down & KEY_A))  return;
+
+    switch (g_row) {
+    case 0:
+        if (g_def_kind == g_bplug + 1)
+            remove_builtin(g_bplug);
+        else
+            install_builtin(g_bplug);
+        break;
+    case 1:
+        if (g_bplug == 0) {
+            agent_cfg_load();
+            g_mode = PM_ACFG;
+            g_row  = 0;
+        } else {
+            g_cfg_bdet = true;
+            pc_load();
+            g_mode = PM_CFG;
+            g_row  = 0;
+        }
+        break;
+    case 2:
+        g_help_which = (g_bplug == 0);
+        g_mode = PM_HELP;
+        break;
+    default:
+        break;
+    }
+}
+
+/* ---- AI 操控员设置：编辑缓冲 + 自绘键盘 ---- */
+static void aedit_begin(int row)
+{
+    const char *title = "";
+
+    switch (row) {
+    case 0: title = "模型";     break;
+    case 1: title = "接口地址"; break;
+    case 2: title = "任务";     break;
+    default: return;
+    }
+    /* 从字段拷进临时缓冲：B 取消时原值不动 */
+    snprintf(g_ebuf, sizeof g_ebuf, "%s", row == 0 ? g_a_model :
+             row == 1 ? g_a_base : g_a_task);
+    if (!dockui_edit_open(g_ebuf, sizeof g_ebuf, title)) {
+        app_status_set(S(S0403));
+        return;
+    }
+    g_edit_row = row;
+}
+
+static void aedit_apply(void)
+{
+    int row = g_edit_row;
+
+    g_edit_row = -1;
+    dockui_edit_close();
+    switch (row) {
+    case 0: snprintf(g_a_model, sizeof g_a_model, "%s", g_ebuf); break;
+    case 1: snprintf(g_a_base,  sizeof g_a_base,  "%s", g_ebuf); break;
+    case 2: snprintf(g_a_task,  sizeof g_a_task,  "%s", g_ebuf); break;
+    default: return;
+    }
+    agent_cfg_save();
+}
+
+static void handle_acfg(u32 down)
+{
+    if (down & KEY_UP)   { if (g_row > 0) --g_row; return; }
+    if (down & KEY_DOWN) { if (g_row + 1 < ACFG_ROWS) ++g_row; return; }
+    if (down & KEY_A)    aedit_begin(g_row);
 }
 
 static void handle_cfg(u32 down)
@@ -642,7 +1238,7 @@ static void handle_cfg(u32 down)
 
     if (down & KEY_A) {
         pc_save();
-        g_mode = PM_DETAIL;
+        g_mode = g_cfg_bdet ? PM_BDET : PM_DETAIL;
         g_row  = 1;
     }
 }
@@ -651,22 +1247,57 @@ static void plugins_handle(u32 down, u32 held)
 {
     (void)held;
 
+    /* 自绘键盘开着：整屏归它（SELECT 完成、B 取消、其余喂 IME） */
+    if (dockui_edit_active()) {
+        int tx, ty;
+
+        if (down & KEY_SELECT) {
+            aedit_apply();
+            return;
+        }
+        if (down & KEY_B) {
+            g_edit_row = -1;
+            dockui_edit_close();
+            app_status_set(S(S0134));
+            return;
+        }
+        if (app_touch_down(&tx, &ty)) {
+            dockui_ime_touch(tx, ty);
+            return;
+        }
+        dockui_ime_keys(down);
+        return;
+    }
+
     if (down & KEY_B) {
         switch (g_mode) {
         case PM_LIST:
             app_pop();
             return;
         case PM_CFG:
-            /* 从设置返回不算保存：和"改了才保存"的直觉一致，
-             * 用户按 B 就是放弃。
-             */
-            g_mode = PM_DETAIL;
+            g_mode = g_cfg_bdet ? PM_BDET : PM_DETAIL;
             g_row  = 1;
+            return;
+        case PM_ACFG:
+            g_mode = PM_BDET;
+            g_row  = 1;
+            return;
+        case PM_DETAIL:
+        case PM_BDET:
+            g_mode = PM_LIST;
+            g_row  = 0;
             return;
         default:
             g_mode = PM_LIST;
+            g_row  = 0;
             return;
         }
+    }
+
+    if (down & KEY_X) {
+        if (g_mode == PM_LIST)
+            toggle_loader();
+        return;
     }
 
     if (down & KEY_Y) {
@@ -680,9 +1311,11 @@ static void plugins_handle(u32 down, u32 held)
 
     switch (g_mode) {
     case PM_DETAIL:  handle_detail(down); break;
+    case PM_BDET:    handle_bdet(down);   break;
     case PM_CFG:     handle_cfg(down);    break;
+    case PM_ACFG:    handle_acfg(down);   break;
     case PM_HELP:
-    case PM_INSTALL:                      /* 文字页只响应 B（上面已处理） */
+    case PM_INSTALL:
         break;
     default:         handle_list(down);   break;
     }

@@ -33,6 +33,89 @@ static bool      g_has_pending;
 const char *actions_dir(void) { return ACT_DIR; }
 const char *actions_log(void) { return ACT_LOG; }
 
+/* 最近一次成功写出去的文件/HTML —— 见 actions.h。
+ *   g_last_write 只在内存里（"刚才写了什么"）；
+ *   g_last_html  另外落一份到 out/.last_html（重启后「浏览」仍知道最近做出的 HTML）。
+ * 3DS 的 sdmc 不给文件修改时间（stat 的 st_mtime 恒为 0），没法按 mtime 选最新，
+ * 所以"最近写出的 HTML"只能靠写的那一刻自己记。 */
+static char g_last_write[192];
+static char g_last_html[192];
+static bool g_last_html_loaded;
+
+#define LAST_HTML_FILE  ACT_DIR "/.last_html"
+
+static bool html_name(const char *n)
+{
+    static const char *const EXT[2] = { ".html", ".htm" };
+
+    for (int e = 0; e < 2; ++e) {
+        size_t el = strlen(EXT[e]);
+        size_t nl = strlen(n);
+        size_t i;
+
+        if (nl <= el)
+            continue;
+        for (i = 0; i < el; ++i) {
+            char c = n[nl - el + i];
+
+            if (c >= 'A' && c <= 'Z')
+                c = (char)(c - 'A' + 'a');
+            if (c != EXT[e][i])
+                break;
+        }
+        if (i == el)
+            return true;
+    }
+    return false;
+}
+
+void actions_mark_written(const char *path)
+{
+    if (!path || !path[0])
+        return;
+    snprintf(g_last_write, sizeof g_last_write, "%.*s",
+             (int)(sizeof g_last_write - 1), path);
+
+    if (html_name(path)) {
+        FILE *f;
+
+        snprintf(g_last_html, sizeof g_last_html, "%.*s",
+                 (int)(sizeof g_last_html - 1), path);
+        g_last_html_loaded = true;
+        util_mkdirs(ACT_DIR);
+        f = fopen(LAST_HTML_FILE, "wb");
+        if (f) {
+            fwrite(g_last_html, 1, strlen(g_last_html), f);
+            fclose(f);
+        }
+    }
+}
+
+const char *actions_last_write(void)
+{
+    return g_last_write[0] ? g_last_write : NULL;
+}
+
+const char *actions_last_html(void)
+{
+    if (!g_last_html_loaded) {
+        FILE  *f;
+        size_t n;
+
+        g_last_html_loaded = true;
+        f = fopen(LAST_HTML_FILE, "rb");
+        if (f) {
+            n = fread(g_last_html, 1, sizeof g_last_html - 1, f);
+            fclose(f);
+            while (n > 0 && (g_last_html[n - 1] == '\n' ||
+                             g_last_html[n - 1] == '\r'))
+                --n;
+            g_last_html[n] = '\0';
+        }
+    }
+    return g_last_html[0] ? g_last_html : NULL;
+}
+
 /* --------------------------------------------------------------------------
  * 编译期常量的人话
  * ----------------------------------------------------------------------- */
@@ -43,6 +126,7 @@ const char *actions_verb(ActionId id)
         case ACT_ASK:          return S(S0984);   /* 提问 */
         case ACT_FILE_FETCH:   return S(S0991);   /* 下载文件 */
         case ACT_FILE_WRITE:   return S(S0828);
+        case ACT_FILE_MKDIR:   return S(S1037);
         case ACT_PKG_INSTALL:  return S(S0829);
         case ACT_LOCALE_SET:   return S(S0830);
         case ACT_LOCALE_CLEAR: return S(S0831);
@@ -77,6 +161,10 @@ const char *actions_detail(ActionId id)
         case ACT_FILE_WRITE:
             return "会在 SD 卡的 3ds/aiconsole/out/ 里写一个文件。"
                    "同名文件会被覆盖，卡上别的东西它碰不到。";
+        case ACT_FILE_MKDIR:
+            return "会在 SD 卡的 3ds/aiconsole/out/ 里建一个文件夹"
+                   "（L4/L5 下给 sdmc:/ 绝对路径时在所指位置建，缺的上级目录一并建好）。"
+                   "已经存在时不会覆盖，直接告诉你已经在了。";
         case ACT_PKG_INSTALL:
             /* 这一条必须把**能力边界**写在用户眼前，而且它已经改过两次，
              * 两次都是因为先前写了没验证过的断言：
@@ -486,7 +574,9 @@ ActionId actions_parse(const char *reply, char *clean, size_t clean_cap,
          * 早先用 strncmp(hdr,"file.write",10)，于是 "file.writeX" 也会被
          * 认成 file.write —— 而"多出来的那几个字符"正是协议被试探的痕迹。
          * 动作名在这里是**编译期白名单**的入口，匹配宽一格就等于白名单宽一格。 */
-        if (hdr_match(hdr, "file.write"))
+        if (hdr_match(hdr, "file.mkdir"))
+            out->id = ACT_FILE_MKDIR;
+        else if (hdr_match(hdr, "file.write"))
             out->id = ACT_FILE_WRITE;
         else if (hdr_match(hdr, "pkg.install"))
             out->id = ACT_PKG_INSTALL;
@@ -870,7 +960,7 @@ bool actions_is_readonly(ActionId id)
 
 bool actions_is_fileop(ActionId id)
 {
-    return id == ACT_FILE_DELETE || id == ACT_FILE_RENAME ||
+    return id == ACT_FILE_MKDIR || id == ACT_FILE_DELETE || id == ACT_FILE_RENAME ||
            id == ACT_KEY_REMOVE || id == ACT_KEY_SWITCH ||
            id == ACT_TRASH_PURGE || id == ACT_SVC_SET;
 }
@@ -945,6 +1035,34 @@ bool actions_check_fileop(const ActionReq *req, char *msg, size_t msg_cap)
         return false;
     msg[0] = '\0';
 
+    if (req->id == ACT_FILE_MKDIR) {
+        const char *base;
+
+        if (!req->name[0]) {
+            snprintf(msg, msg_cap,
+                     "要写明建哪个文件夹（name= 文件夹名，或 sdmc:/ 开头的完整路径）");
+            return false;
+        }
+        /* 与 file.write 同一套校验：裸名走 name_ok（只能是 out/ 里的一级目录），
+         * sdmc:/ 绝对路径走 abs_path_ok（等级 / 分区 / .. / 长度）。 */
+        if (!file_name_ok(req->name, msg, msg_cap)) {
+            if (!msg[0])
+                snprintf(msg, msg_cap,
+                         "文件夹名不合法，已拦下：%.40s（不能带 / \\ : 或 ..）",
+                         req->name);
+            return false;
+        }
+        /* 最后一段不能以点开头：.trash / .last_html 这类系统目录不建也不碰。 */
+        base = strrchr(req->name, '/');
+        base = base ? base + 1 : req->name;
+        if (base[0] == '.') {
+            snprintf(msg, msg_cap,
+                     "文件夹名不能以点开头（那是系统目录）：%.40s", req->name);
+            return false;
+        }
+        return true;
+    }
+
     if (req->id == ACT_FILE_DELETE) {
         if (!req->name[0]) {
             snprintf(msg, msg_cap, "要写明删哪个文件（name= 文件名）");
@@ -975,9 +1093,17 @@ bool actions_check_fileop(const ActionReq *req, char *msg, size_t msg_cap)
             snprintf(msg, msg_cap, "要写明原名与新名（name= 原名 to= 新名）");
             return false;
         }
-        if (!name_ok(req->name) || !name_ok(req->to)) {
-            snprintf(msg, msg_cap,
-                     "文件名不合法，已拦下：%.30s -> %.30s", req->name, req->to);
+        /* ★ 2026-12-18：原来这里用 name_ok（只认裸文件名）—— 而 actfile_rename
+         *   与 actions_req_outside 早就按"L4/L5 可给 sdmc:/ 绝对路径"
+         *   铺好了路（out_path 两种形态都接）。校验拦在前面，等于
+         *   改名成了文件类里**唯一**越不了界的那个，与 L5 的口径不符。
+         *   改用 file_name_ok：裸名照旧，绝对路径走等级/分区/.. 守卫。 */
+        if (!file_name_ok(req->name, msg, msg_cap) ||
+            !file_name_ok(req->to, msg, msg_cap)) {
+            if (!msg[0])
+                snprintf(msg, msg_cap,
+                         "文件名不合法，已拦下：%.30s -> %.30s",
+                         req->name, req->to);
             return false;
         }
         if (!strcmp(req->name, req->to)) {
@@ -1414,13 +1540,31 @@ bool actions_run(const ActionReq *req, char *msg, size_t cap)
          *        看得见），要装才落 pkgs/（那是安装器唯一认的地方）。
          *        原来的实现不管装不装都塞 pkgs/，与手册里
          *        "落地永远是沙箱 out/" 直接矛盾。 */
+        /* ☆ 2026-12-20：install=1 只认两种后缀 —— 没有后缀（或 .zip/.3ds）
+         *   下完只会让 pkg_install 去找 "<name>.3dsx" 而找不到，
+         *   报出来的失败像"包坏了"，其实是"根本不是能装的包"。
+         *   下之前就拦下，并把两种合法后缀说清楚，让模型改对地址再来。 */
+        if (req->install_after) {
+            bool ok_cia  = (bl > 4) && (strcasecmp(name + bl - 4, ".cia") == 0);
+            bool ok_3dsx = (bl > 5) && (strcasecmp(name + bl - 5, ".3dsx") == 0);
+
+            if (!ok_cia && !ok_3dsx) {
+                snprintf(msg, cap,
+                         "install=1 只认 .cia（装进主菜单）或 .3dsx（装到 3ds/）后缀；"
+                         "地址给的文件名是 %s，没有下载。", name);
+                return false;
+            }
+        }
+
         {
             const char *dir = req->install_after ? "sdmc:/3ds/aiconsole/pkgs"
                                                  : ACT_DIR;
             util_mkdirs(dir);
 
-            /* 16MB 上限：3DS 的卡不是仓库，一个手滑的地址不该把卡写满。 */
-            if (!netdl_fetch(u, dir, name, 16u * 1024u * 1024u,
+            /* 上限与 .cia 安装上限同一个数（PKG_CIA_MAX_BYTES ≈ 3.8 GB）。
+             * 早先写死 16MB：绝大多数 ROM 的 .cia 下到 16 MB 就被中止 ——
+             * "下载后安装"这条路对真实游戏从未成立过。 */
+            if (!netdl_fetch(u, dir, name, PKG_CIA_MAX_BYTES,
                              req->sha256[0] ? req->sha256 : NULL, &r)) {
                 snprintf(msg, cap, "%s", r.msg);
                 return false;
@@ -1638,6 +1782,9 @@ bool actions_run(const ActionReq *req, char *msg, size_t cap)
                  (int)got, (int)want);
         return false;
     }
+
+    /* 记下这份落点：「浏览」格自动打开最新 HTML 时要认它（见 actions.h）。 */
+    actions_mark_written(path);
 
     /* 回报里必须给**真实落点**：越界写的时候，用户和模型都只看得见这句话，
      * 而"已创建 xxx"如果只写文件名，谁都不知道它到底落在卡的哪里。 */

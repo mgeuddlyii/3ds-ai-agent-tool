@@ -195,7 +195,7 @@ static const char *const g_zh[] = {
     "没有待确认的动作。按 B 返回。",  /* S0180 */
     "认识它才允许",  /* S0181 */
     "要装的包",  /* S0182 */
-    "%d 字节（%.1f MB）",  /* S0183 */
+    "%lld 字节（%.1f MB）",  /* S0183 */
     "找不到这个包",  /* S0184 */
     "包的大小",  /* S0185 */
     "主菜单（会出现在首页）",  /* S0186 */
@@ -896,7 +896,7 @@ static const char *const g_zh[] = {
     "插件",  /* S0881 */
     "luma/plugins 里没有插件",  /* S0882 */
     "A 启用/禁用   Y 刷新   B 返回",  /* S0883 */
-    "插件在 Rosalina 菜单里加载（L + 下 + SELECT）。这一页只改卡上的文件状态。",  /* S0884 */
+    "这里可直接装内置插件、开关 Luma 加载器（写 luma/config.ini，重启生效）。A 进详情，X 切加载器。",  /* S0884 */
     "B 返回",  /* S0885 */
     "改名失败（文件被占用或目录不可写）",  /* S0886 */
     "已刷新",  /* S0887 */
@@ -1041,6 +1041,34 @@ static const char *const g_zh[] = {
     "约 %s / %s（%d%%）",  /* S1026 */
     "压缩",  /* S1027 */
     "已压缩 %d 条，屏幕历史保留",  /* S1028 */
+    "回到底部",  /* S1029 */
+    "按 A 跳到最新",  /* S1030 */
+    "已在最新",  /* S1031 */
+    "\n[安全等级] 现在是 L%d（最高级）。file.write / file.read / file.list / file.delete / file.rename / file.mkdir 都可以直接给 sdmc:/ 开头的绝对路径，写到 SD 卡上任何位置 —— 不要再说「沙箱写不出去」。另外这一档动作会直接执行，不再弹确认屏，别让用户去找「允许」按钮。",  /* S1032 */
+    "\n[安全等级] 现在是 L%d。file.* 可以给 sdmc:/ 开头的绝对路径，但执行前用户会被多问一次（越界许可）。",  /* S1033 */
+    "\n[安全等级] 现在是 L%d。file.* 只能写沙箱 out/（给裸文件名）；sdmc:/ 绝对路径会被拒 —— 要写别处，请用户自己去设置里把等级调到 L4/L5。",  /* S1034 */
+    "运行",  /* S1035 */
+    "… 共 %d 字节，只显示前 %d 字节",  /* S1036 */
+    "创建文件夹",  /* S1037 */
+    "加载器：开（X 切换）",  /* S1038 */
+    "加载器：关（X 切换）",  /* S1039 */
+    "加载器：读不到配置",  /* S1040 */
+    "内置 AI 操控员：已装（A 重装）",  /* S1041 */
+    "内置 AI 操控员：未装（A 安装）",  /* S1042 */
+    "加载器已开（重启生效）",  /* S1043 */
+    "加载器已关（重启生效）",  /* S1044 */
+    "config.ini 写入失败",  /* S1045 */
+    "已安装 · 重启后生效",  /* S1046 */
+    "写入 luma/plugins 失败",  /* S1047 */
+    "已装（旧插件留 .off）· 重启生效",  /* S1048 */
+    "有专属插件会优先，先把它关掉",  /* S1049 */
+    "目标已存在，先关掉同名的",  /* S1050 */
+    "已停用并删除（重启生效）",  /* S1051 */
+    "AI 操控员：已启用",  /* S1052 */
+    "AI 操控员：未启用",  /* S1053 */
+    "翻译插件：已启用",  /* S1054 */
+    "翻译插件：未启用",  /* S1055 */
+    "已保存",  /* S1056 */
 };
 
 static const char *const g_en[] = {
@@ -1226,7 +1254,7 @@ static const char *const g_en[] = {
     "No action waiting. Press B to go back.",  /* S0180 */
     "Allowed only if known",  /* S0181 */
     "Package to install",  /* S0182 */
-    "%d B (%.1f MB)",  /* S0183 */
+    "%lld B (%.1f MB)",  /* S0183 */
     "Package not found",  /* S0184 */
     "Package size",  /* S0185 */
     "Main menu (shows up on Home)",  /* S0186 */
@@ -1927,7 +1955,7 @@ static const char *const g_en[] = {
     "Plugins",  /* S0881 */
     "No plugins in luma/plugins",  /* S0882 */
     "A on/off   Y rescan   B back",  /* S0883 */
-    "Plugins load via the Rosalina menu (L + Down + SELECT). This page only changes files on the card.",  /* S0884 */
+    "Install built-in plugins and toggle Luma's plugin loader here (edits luma/config.ini; reboot to apply). A = details, X = loader.",  /* S0884 */
     "B back",  /* S0885 */
     "Rename failed (file in use or directory not writable)",  /* S0886 */
     "Rescanned",  /* S0887 */
@@ -2072,6 +2100,34 @@ static const char *const g_en[] = {
     "~%s / %s (%d%%)",  /* S1026 */
     "Compress",  /* S1027 */
     "Compressed %d msgs (screen history kept)",  /* S1028 */
+    "Jump to bottom",  /* S1029 */
+    "Press A for latest",  /* S1030 */
+    "At latest",  /* S1031 */
+    "\n[Security level] L%d (maximum). file.write / file.read / file.list / file.delete / file.rename / file.mkdir accept absolute sdmc:/ paths anywhere on the SD card — do not claim the sandbox blocks you. At this level actions run immediately with no confirm screen, so do not tell the user to press Allow.",  /* S1032 */
+    "\n[Security level] L%d. file.* accepts absolute sdmc:/ paths, but the user will be asked to confirm once more.",  /* S1033 */
+    "\n[Security level] L%d. file.* can only write inside the sandbox out/ (bare filenames); absolute sdmc:/ paths are refused — ask the user to raise the level in Settings.",  /* S1034 */
+    "Run",  /* S1035 */
+    "… %d bytes total, showing first %d bytes",  /* S1036 */
+    "Create folder",  /* S1037 */
+    "Loader: ON (X toggles)",  /* S1038 */
+    "Loader: OFF (X toggles)",  /* S1039 */
+    "Loader: config unreadable",  /* S1040 */
+    "Built-in AI Operator: installed (A reinstall)",  /* S1041 */
+    "Built-in AI Operator: not installed (A install)",  /* S1042 */
+    "Loader ON (reboot to apply)",  /* S1043 */
+    "Loader OFF (reboot to apply)",  /* S1044 */
+    "config.ini write failed",  /* S1045 */
+    "Installed — reboot to apply",  /* S1046 */
+    "Failed to write luma/plugins",  /* S1047 */
+    "Installed (old kept as .off) — reboot",  /* S1048 */
+    "Per-game plugin overrides it — disable it first",  /* S1049 */
+    "Target exists — disable that one first",  /* S1050 */
+    "Disabled and removed (reboot to apply)",  /* S1051 */
+    "AI Operator: active",  /* S1052 */
+    "AI Operator: inactive",  /* S1053 */
+    "Translate plugin: active",  /* S1054 */
+    "Translate plugin: inactive",  /* S1055 */
+    "Saved",  /* S1056 */
 };
 
 /* 供 uistr.c 用（数组本体是 static，只有这几个能出去） */

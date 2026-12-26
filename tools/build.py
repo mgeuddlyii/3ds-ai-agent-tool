@@ -213,8 +213,33 @@ TOOL_PY = _VENV_PY if os.path.exists(_VENV_PY) else sys.executable
 #   短标题只能 8 码元（见上面那条注释），所以缩成 "AI Agent" ——
 #   "3DS AI Agent" 是 12 码元，会被**静默截断**成 "3DS AI A"。
 #   全名放在描述里（short desc 上限 64 码元）。
+# ★★ 2026-12-14 真机事故后修：描述文字里**不许再写死版本号**。
+#
+#   0.99.5 之后每一版都改了 shared/ota.h 的 APP_VERSION_NAME，但这两行常量
+#   没跟着走，于是 0.99.6 ~ 0.99.11 打出来的包，在 FBI 安装页和主菜单里
+#   全都自称「测试版 0.99.5」。当天排查时用户看到桌面写着 0.99.5，合理判断
+#   成"装错了旧包"，整条排查方向被带偏了半个多小时。
+#
+#   现在从 ota.h 现读：版本改哪儿都跟着走，一处真源。
+def _version_name():
+    import re
+    p = os.path.join(ROOT, "shared", "ota.h")
+    try:
+        with open(p, encoding="utf-8") as fh:
+            m = re.search(r'#define\s+APP_VERSION_NAME\s+"([^"]+)"', fh.read())
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    # 读不到就退一个明显假的版本，宁可难看也别谎报 —— 谎报正是这次的病根。
+    print("!! 读不到 APP_VERSION_NAME，描述里写 0.0.0-UNKNOWN", flush=True)
+    return "0.0.0-UNKNOWN"
+
+
+VER = _version_name()
+
 APP_TITLE  = "AI Agent"
-APP_DESC   = "3DS AI Agent Tool 测试版 0.99.5 · acrac 设计，DeepSeek V4.1-Flash 制作"
+APP_DESC   = "3DS AI Agent Tool 测试版 %s · acrac 设计" % VER
 # 作者字段：SMDH 的 publisher 是 64 码元，这条 28 码元有余量。
 APP_AUTHOR = "acrac / DeepSeek V4.1-Flash"
 
@@ -223,7 +248,14 @@ APP_AUTHOR = "acrac / DeepSeek V4.1-Flash"
 # 标题同样允许中文（依据同 APP_TITLE 上面的实测结论）。
 APP_TITLE_CIA = "AI Agent"                # 与 3dsx 版同名（桌面显示名一致），
                                          # 区分靠描述文字，不靠标题
-APP_DESC_CIA  = "3DS AI Agent Tool 测试版 0.99.5 · 支持安装游戏"
+APP_DESC_CIA  = "3DS AI Agent Tool 测试版 %s · 支持安装游戏" % VER
+
+# 容量自检：short desc 上限 64 码元，超了是**静默截断**（不报错），
+# 截出来的东西没人看得出问题，所以在这里先喊一声。
+for _n, _s in (("APP_DESC", APP_DESC), ("APP_DESC_CIA", APP_DESC_CIA)):
+    if len(_s) > 64:
+        print("!! %s 有 %d 码元，超过 SMDH 上限 64，会被静默截断：%r"
+              % (_n, len(_s), _s), flush=True)
 
 # Icon used for the HOME-menu entry. Drop an app/icon.png in to override.
 ICON = os.path.join(APP, "icon.png")
@@ -352,6 +384,36 @@ def emit_agentdoc_asm(agent_md, hdr, asm,
                     len(payload)))
     print("AGENT: %d bytes -> %s (embedded, sym=%s)"
           % (len(payload), os.path.basename(asm), txt_sym), flush=True)
+    return True
+
+
+def emit_blob_asm(src, hdr, asm, sym):
+    """把一份二进制（内置插件 .3gx）编成 .s + extern 头，用 .incbin 不展开。
+
+    为什么不用 bin2s / emit_agentdoc_asm：插件约 1MB，展开成 .byte 会有
+    6 万行、每次构建白等一截；.incbin 一行就够，符号名也由我们定死。
+    头里的 xxx_SIZE 用起止符号相减，与文件真实长度**恒等**（不另写数字）。
+    """
+    if not os.path.exists(src):
+        print("MISSING 内置插件：%s（先在 plugin/agent 里 make 出 agent.3gx）" % src,
+              flush=True)
+        return False
+    p = os.path.abspath(src).replace("\\", "/")
+    with open(hdr, "w", encoding="ascii") as fh:
+        fh.write(
+            "#pragma once\n#include <stddef.h>\n#include <stdint.h>\n"
+            "extern const uint8_t %(s)s[];\n"
+            "extern const uint8_t %(s)s_end[];\n"
+            "#define %(S)s_SIZE ((size_t)(%(s)s_end - %(s)s))\n"
+            % {"s": sym, "S": sym.upper()})
+    with open(asm, "w", encoding="ascii") as fh:
+        fh.write(
+            '.section .rodata\n'
+            '.global %(s)s\n.type %(s)s, %%object\n.align 4\n%(s)s:\n'
+            '.incbin "%(p)s"\n'
+            '.global %(s)s_end\n%(s)s_end:\n'
+            '.section .note.GNU-stack,"",%%progbits\n'
+            % {"s": sym, "p": p})
     return True
 
 
@@ -588,6 +650,37 @@ def main():
                    "compile " + sname):
             return 1
         binobjs.append(o)
+
+    # ---- 1c. 内嵌内置插件（AI 操控员 3gx）--------------------------------
+    #    打包进程序本体：用户在「更多 → 插件」页按一下就能写到 luma/plugins，
+    #    不用电脑拷贝，也不用为这个插件单独进一次 Rosalina 菜单。
+    plug_src = os.path.join(ROOT, "plugin", "agent", "agent.3gx")
+    plug_hdr = os.path.join(BUILD, "plugin_agent_bin.h")
+    plug_asm = os.path.join(BUILD, "plugin_agent.s")
+    plug_obj = os.path.join(BUILD, "plugin_agent.o")
+    if not emit_blob_asm(plug_src, plug_hdr, plug_asm, "plugin_agent_3gx"):
+        return 1
+    if not run([GCC] + CFLAGS + INC + ["-c", plug_asm, "-o", plug_obj],
+               "compile plugin_agent.s"):
+        return 1
+    binobjs.append(plug_obj)
+    print("PLUGIN: %d bytes -> %s (embedded)"
+          % (os.path.getsize(plug_src), os.path.basename(plug_asm)), flush=True)
+
+    # 第二个内置插件：翻译插件（translate.3gx）。两个插件各有各的设置文件
+    # （agent.ini / plugin.ini），在 App 插件页里分开展示、安装/删除。
+    plug_src = os.path.join(ROOT, "plugin", "translate", "translate.3gx")
+    plug_hdr = os.path.join(BUILD, "plugin_translate_bin.h")
+    plug_asm = os.path.join(BUILD, "plugin_translate.s")
+    plug_obj = os.path.join(BUILD, "plugin_translate.o")
+    if not emit_blob_asm(plug_src, plug_hdr, plug_asm, "plugin_translate_3gx"):
+        return 1
+    if not run([GCC] + CFLAGS + INC + ["-c", plug_asm, "-o", plug_obj],
+               "compile plugin_translate.s"):
+        return 1
+    binobjs.append(plug_obj)
+    print("PLUGIN: %d bytes -> %s (embedded)"
+          % (os.path.getsize(plug_src), os.path.basename(plug_asm)), flush=True)
 
     # ---- 2. compile -------------------------------------------------------
     objs = list(binobjs)

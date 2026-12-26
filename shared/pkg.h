@@ -138,6 +138,14 @@ PkgState pkg_install(const char *name, const char *want_sha256,
  * 返回写入条数；每条写进 names[i]（cap 大小）。 */
 int pkg_list(char names[][PKG_NAME_MAX + 1], int max, int *count_out);
 
+/* .cia 单包上限（与 file.fetch 的下载上限共用这一个数：下得下来却装不上
+ * 是最坏的组合）。取 3800 MB：FAT32 单个文件硬上限 4 GB，3DS 最大的游戏
+ * 包也在 4 GB 以内，留一点余量。
+ * ⚠️ 别跟 PKG_MAX_BYTES（32 MB，.3dsx 用）合并 —— 那是给自制程序定的；
+ *    合并成 32 MB 会让正常 ROM 一律装不进，合并成 3800 MB 则让一个
+ *    手滑的 .3dsx 地址也能把卡写穿。 */
+#define PKG_CIA_MAX_BYTES ((size_t)3800u * 1024u * 1024u)
+
 /* ==========================================================================
  * .cia 路线：装到主菜单
  *
@@ -167,7 +175,7 @@ bool pkg_cia_name_ok(const char *name);
  * 看似省事，但它把"名字决定去向"这件事埋进了函数内部 ——
  * 而名字是模型给的。宁可两处各写 5 行，也不给模型一条能影响
  * "读哪个文件"的隐含通道。 */
-bool pkg_cia_size(const char *name, int *out_bytes);
+bool pkg_cia_size(const char *name, long long *out_bytes);
 
 /* 装一个 .cia 到主菜单。
  *

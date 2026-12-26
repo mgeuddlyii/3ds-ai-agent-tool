@@ -58,6 +58,7 @@
 #include <stdarg.h>          /* vlog()：语音黑匣子 */
 #include <time.h>            /* time()：每条消息的时间戳 */
 #include <stdio.h>
+#include <stdlib.h>   /* 2026-12-27：思考内容的动态缓冲（realloc/free） */
 #include <string.h>
 #include "uistr.h"
 
@@ -67,7 +68,12 @@
  * 48 条约 96KB，对 64MB 的机器不算负担。 */
 #define CHAT_MAX   48
 #define CHAT_TEXT  150      /* 用户一条输入的上限（软键盘里也就打这么多） */
-#define CHAT_AITXT 1024     /* AI 回复的显示上限。2KB 全收会一条占满整个聊天记录 */
+/* ★ 2026-12-20：1024 → 8448。HTML 代码框（MSG_CODE）要把整份 file.write
+ *   内容放进来（上限 8192 字节），1024 只能装下千把字。48 条 × 8.4KB ≈ 405KB
+ *   静态区 —— 对 64MB 内存不算负担；正常聊天消息仍由 push_reply_chunks
+ *   按 REPLY_CHUNK(1023) 切块，只有代码框这条单独的路径用到这么大。
+ *   流式增量那边**单独收紧**到 REPLY_CHUNK（见 on_delta），别跟着涨。 */
+#define CHAT_AITXT 8448
 
 /* 每次请求最多带几条上下文。这是**界面侧**的意愿上限（"我最多愿意给这么多"），
  * chatapi 那边还有一道独立的 40KB 字节预算兜底（"装得下才算数"）。
@@ -93,6 +99,7 @@ typedef enum {
     MSG_AI,         /* AI 的回复（正文） */
     MSG_ACTION,     /* 动作的执行/拒绝结果（界面自己记的一条，不进上下文） */
     MSG_SYS,        /* 开场引导语、发送失败提示这类（同样不进上下文） */
+    MSG_CODE,       /* ★ 2026-12-20：file.write 写出的 HTML 代码框（不进上下文） */
 } MsgKind;
 
 typedef struct {
@@ -108,11 +115,21 @@ typedef struct {
      *
      * 展示时是**贴在正文上面的一块**，可以收起/展开，不是正文的一部分：
      * 混进正文会让用户以为 AI 在回答里自言自语。 */
-    char think[CHAT_THINK_MAX];
+    /* ★★ 2026-12-27：思考**不设固定上限**（用户："思考应该是可以无上限的，可能有长任务"）。
+     *   改成堆上动态缓冲：初始 4KB，不够就翻倍 realloc，直到内存真的用尽
+     *   （那时保留已有内容 + 记一条 OOM，不崩）。NULL = 这条没有思考。
+     *   容量/长度单独存着，避免每段 delta 都 strlen 一遍（长思考 O(n²)）。 */
+    char  *think;
+    size_t think_cap;   /* 分配容量（含结尾 NUL） */
+    size_t think_len;   /* 当前长度（不含 NUL） */
     /* 这条是什么时候说的（unix 秒；0 = 不知道，比如老版本写的记录）。
      * 存在消息里而不是渲染时取"现在"—— 一屏里十条消息全都显示同一个
      * 时间，那是刚启动的画面，不是它们真正说过的时间。 */
     unsigned ts;
+    /* ★ 2026-12-20：MSG_CODE 专用 —— 头行显示的文件名、以及「运行」按钮
+     * 要打开的真实路径（file.write 在 L4/L5 下可以是 out/ 之外的绝对路径）。 */
+    char label[80];
+    char fpath[200];
 } Msg;
 
 static Msg  g_msgs[CHAT_MAX];
@@ -492,6 +509,7 @@ static size_t g_live_len;
  * → curl 断开 → chatapi 把"叫停"当成功（收多少算多少），见 chatapi.c
  * 里 sink_sse 的 return 0。这里只负责把那个 false 喂出去。 */
 static bool g_live_cancel;
+static bool g_think_oom_note;     /* 思考缓冲 OOM 只报一次（2026-12-27） */
 static u64  g_live_tick;
 static int  g_live_count;
 static int  g_live_trace;       /* 已记了几条长度轨迹 */
@@ -542,18 +560,33 @@ static bool chat_ready(void);
 /* ---- 思考块的展开状态 ----
  * -1 = 全都收着。默认**收着**：展开的话一段思考会把整屏吃掉，
  * 用户反而看不到它最后给的答案是啥。要看得自己点开。 */
+/* ★ 2026-12-27 第二轮：g_think_open = 思考**阅读浮层**正开着的那一条（-1=关）。 */
 static int  g_think_open = -1;
-/* 流式期间"正在收思考" —— 这会儿自动展开，因为这是唯一能看到
- * 模型正在想什么的时刻（真机上思考可能持续好几秒，屏幕不能是一片空白）。 */
+/* 流式期间"正在收思考" —— 顶屏底部的小窗靠它显示（见 think_win_render）。 */
 static bool g_live_thinking;
 
-/* 思考块展开时最多显示这么多字节（超出就截，尾部加省略号）。
+/* ★★ 2026-12-27 第二轮：思考改成顶屏上的两个**浮层**，不再内联进消息流。
  *
- * 为什么必须截：一块思考可以到 1KB，全画出来就是十几行 ——
- * 上屏整个内容区只有 9 行，于是它把"这条消息要说什么"全挤出去了。
- * 240 字节 ≈ 4~5 行，剩下的字数在标题那行交代（"思考过程（N 字）"），
- * 用户知道"还有更多、但屏幕上放不下"，而不是看到一段没头没尾的话。 */
-#define THINK_SHOW_BYTES 240
+ *   用户真机反馈：思考流得很快时那块字一下把整屏占满，然后整屏开始往下滚。
+ *   现在：
+ *     · 正在思考 → 顶屏底部一个**固定高度的小窗**（think_win_render）：
+ *       标题 + 一行正在想的最新尾巴，高度恒为 2 行、不参与消息排版 ——
+ *       写多长都不会把内容顶走、也不会触发滚动；
+ *     · 用户点下屏页眉的「思考」钮 → 展开**整块阅读浮层**（think_view_render）：
+ *       完整思考，↑↓ / 摇杆翻看，再点一次或 B 收起。
+ *   消息流里只留一行折叠标题（"思考过程（N 字）▶"）。 */
+#define THINK_WIN_X    10.0f
+#define THINK_WIN_W    ((float)R_TOP_W - 20.0f)
+
+#define THINK_VIEW_X   6.0f
+#define THINK_VIEW_Y   ((float)W_TOP_CONTENT_Y)
+#define THINK_VIEW_W   ((float)R_TOP_W - 12.0f)
+#define THINK_VIEW_H   ((float)(W_TOP_CONTENT_B - W_TOP_CONTENT_Y))
+#define THINK_BODY_X   (THINK_VIEW_X + 8.0f)
+#define THINK_BODY_W   (THINK_VIEW_W - 16.0f)
+
+static size_t g_think_off;      /* 浮层顶行的起始字节（始终落在 UTF-8 边界、行首） */
+static bool   g_think_follow;   /* 浮层跟着流式思考的尾巴走（用户没往上翻时） */
 
 static const char *kind_badge(MsgKind k)
 {
@@ -561,8 +594,24 @@ static const char *kind_badge(MsgKind k)
         case MSG_ME:     return S(S0097);
         case MSG_AI:     return "AI";
         case MSG_ACTION: return S(S0098);
+        case MSG_CODE:   return "";
         default:         return S(S0099);
     }
+}
+
+/* ★★ 2026-12-20：HTML 代码框的「运行」按钮状态 —— 见 render_top /
+ *   body_code_card / chat_run_btn_draw。只在头行**完整落在阅读区里**时
+ *   g_run_shown 为真（render_top 每帧先清、画到那一行再置）。 */
+static bool g_run_shown;
+static char g_run_label[80];
+static char g_run_path[200];
+
+static const char *run_btn_text(void)
+{
+    static char buf[32];
+
+    snprintf(buf, sizeof buf, "▶ %s", S(S1035));
+    return buf;
 }
 
 /* 一条消息的"头行"：`[我] 正文`。
@@ -583,6 +632,7 @@ static RColor kind_color(MsgKind k)
         case MSG_ME:     return w_c(C_SLOT_ACC_DK);
         case MSG_AI:     return w_c(C_SLOT_FG);
         case MSG_ACTION: return w_c(C_SLOT_ACCENT);
+        case MSG_CODE:   return w_c(C_SLOT_FG);
         default:         return w_c(C_SLOT_MUTED);
     }
 }
@@ -594,37 +644,345 @@ static RColor kind_bar(MsgKind k)
         case MSG_ME:     return w_c(C_SLOT_ACCENT);
         case MSG_AI:     return w_c(C_SLOT_LINE);
         case MSG_ACTION: return w_c(C_SLOT_ACCENT);
+        case MSG_CODE:   return w_c(C_SLOT_ACCENT);
         default:         return w_c(C_SLOT_FAINT);
     }
 }
 
-static bool think_is_open(int i)
+/* ---- 思考内容动态缓冲（2026-12-27）--------------------------------------- */
+static const char *msg_think(int i)
 {
-    if (!g_msgs[i].think[0])
-        return false;
-    if (i == g_live_slot && g_live_thinking)
-        return true;                 /* 流式收思考时自动展开 */
-    return (i == g_think_open);
+    return g_msgs[i].think ? g_msgs[i].think : "";
 }
 
-/* 把思考内容截成能显示的一段。**按 UTF-8 字符边界回退**再补省略号 ——
- * 按字节硬切会把一个汉字劈成半个（中文 UTF-8 在 C 里踩过四次，见 memory）。 */
-static void think_display(const char *in, char *out, size_t cap)
+static void msg_think_clear(int i)
 {
-    size_t n = strlen(in);
+    if (g_msgs[i].think)
+        free(g_msgs[i].think);
+    g_msgs[i].think     = NULL;
+    g_msgs[i].think_cap = 0;
+    g_msgs[i].think_len = 0;
+}
 
-    if (n <= THINK_SHOW_BYTES) {
-        snprintf(out, cap, "%s", in);
+/* 追加 n 字节。返回 false = 内存不足（原文保持不动）。 */
+static bool msg_think_append(int i, const char *p, size_t n)
+{
+    size_t need = g_msgs[i].think_len + n + 1;
+
+    if (n == 0)
+        return true;
+    if (need > g_msgs[i].think_cap) {
+        size_t nc = g_msgs[i].think_cap ? g_msgs[i].think_cap : 4096;
+        char  *np;
+
+        while (nc < need)
+            nc *= 2;
+        np = (char *)realloc(g_msgs[i].think, nc);
+        if (!np)
+            return false;
+        g_msgs[i].think     = np;
+        g_msgs[i].think_cap = nc;
+    }
+    memcpy(g_msgs[i].think + g_msgs[i].think_len, p, n);
+    g_msgs[i].think_len += n;
+    g_msgs[i].think[g_msgs[i].think_len] = '\0';
+    return true;
+}
+
+static void msg_think_set(int i, const char *p)
+{
+    msg_think_clear(i);
+    if (p && p[0])
+        msg_think_append(i, p, strlen(p));
+}
+
+static bool think_is_open(int i)
+{
+    return g_msgs[i].think_len && i == g_think_open;
+}
+
+/* 消息流里要不要画那行折叠标题。流式收思考期间**不画** —— 这段时间由
+ * 底部小窗负责（标题里的字数每个 token 都在变，画进流里会让排版跟着抖）。 */
+static bool think_header_shown(int i)
+{
+    if (!g_msgs[i].think_len)
+        return false;
+    if (i == g_live_slot && g_live_thinking)
+        return false;
+    return true;
+}
+
+/* 浮层正文区的上下沿（跟字号缩放走）与可见行数。 */
+static float think_body_y(void)
+{
+    return THINK_VIEW_Y + (float)text_line_h() + 6.0f;
+}
+
+static float think_body_b(void)
+{
+    return THINK_VIEW_Y + THINK_VIEW_H - (float)text_line_h() - 4.0f;
+}
+
+static int think_view_rows(void)
+{
+    int r = (int)((think_body_b() - think_body_y()) / (float)text_line_h());
+
+    return r < 1 ? 1 : r;
+}
+
+/* 取一段能塞进 maxw 的**尾部**（前缀…）。单行，给"正在思考"小窗用。 */
+static void think_tail_fit(const char *s, float maxw, char *out, size_t cap)
+{
+    size_t len = strlen(s), i = len;
+    float  w = 0.0f;
+    const float ell = (float)text_width("…");
+
+    while (i > 0) {
+        size_t p = i - 1;
+        char   cp[8];
+        int    n;
+        float  cw;
+
+        while (p > 0 && ((unsigned char)s[p] & 0xC0) == 0x80)
+            --p;
+        n = (int)(i - p);
+        if (n > 7) n = 7;
+        memcpy(cp, s + p, (size_t)n);
+        cp[n] = '\0';
+        cw = (float)text_width(cp);
+        if (w + cw + ell > maxw)
+            break;
+        w += cw;
+        i = p;
+    }
+    if (i == 0)
+        snprintf(out, cap, "%s", s);
+    else
+        snprintf(out, cap, "…%s", s + i);
+}
+
+/* 从 s 起按宽 max_w 折行：跳过末尾前 rows 行，返回尾部窗口起点的字节偏移。
+ * 一趟扫完（环形记最近 rows 个行首），长思考也只 O(n)。 */
+static size_t think_tail_off(const char *s, int max_w, int rows)
+{
+    size_t ring[12];
+    int    ri = 0;
+    size_t pos = 0;
+
+    if (rows > 10) rows = 10;
+    if (rows < 1)  rows = 1;
+    while (s[pos]) {
+        size_t nb;
+
+        ring[ri % 11] = pos;
+        ++ri;
+        nb = text_next_line_bytes(s + pos, max_w);
+        if (!nb)
+            break;
+        pos += nb;
+    }
+    if (ri <= rows)
+        return 0;
+    return ring[(ri - rows) % 11];
+}
+
+/* off 之前那一行的起点（off 必须是行首）。 */
+static size_t think_prev_line(const char *s, int max_w, size_t off)
+{
+    size_t pos = 0, prev = 0;
+
+    while (pos < off && s[pos]) {
+        size_t nb = text_next_line_bytes(s + pos, max_w);
+
+        if (!nb || pos + nb >= off)
+            break;
+        prev = pos + nb;
+        pos  = prev;
+    }
+    return prev;
+}
+
+/* 从 s 抄出至多 rows 行的内容（UTF-8 边界）到 out；返回抄出的字节数。
+ * 浮层每帧只排这一小段 —— 思考可能有几十 KB，整串交给 w_wrap 会每帧把
+ * 全部字都走一遍，3DS 上就是肉眼可见的卡。 */
+static size_t think_slice(const char *s, int max_w, int rows, char *out, size_t cap)
+{
+    size_t len = strlen(s), pos = 0;
+
+    for (int k = 0; k < rows && pos < len; ++k) {
+        size_t nb = text_next_line_bytes(s + pos, max_w);
+
+        if (!nb)
+            break;
+        pos += nb;
+    }
+    if (pos > cap - 1) {
+        pos = cap - 1;
+        while (pos > 0 && ((unsigned char)s[pos] & 0xC0) == 0x80)
+            --pos;
+    }
+    memcpy(out, s, pos);
+    out[pos] = '\0';
+    return pos;
+}
+
+/* 流式思考又长了：浮层正跟着尾巴时，把窗口往前挪到"刚好装下最后几行"。 */
+static void think_view_follow(void)
+{
+    int i = g_think_open;
+    const char *s;
+    int w = (int)THINK_BODY_W, rows = think_view_rows();
+
+    if (!g_think_follow || i < 0 || i >= g_count)
         return;
-    }
-    {
-        size_t cut = THINK_SHOW_BYTES;
+    s = msg_think(i);
+    for (;;) {
+        const char *q = s + g_think_off;
+        size_t nb;
 
-        while (cut > 0 && ((unsigned char)in[cut] & 0xC0) == 0x80)
-            --cut;
-        snprintf(out, cap, S(S0100),
-                 (int)cut, in, (int)n);
+        if (!q[0] || text_line_count(q, w) <= rows)
+            break;
+        nb = text_next_line_bytes(q, w);
+        if (!nb)
+            break;
+        g_think_off += nb;
     }
+}
+
+static void think_view_open(int i, bool live)
+{
+    g_think_open = i;
+    if (live) {
+        g_think_off    = think_tail_off(msg_think(i), (int)THINK_BODY_W, think_view_rows());
+        g_think_follow = true;
+    } else {
+        g_think_off    = 0;
+        g_think_follow = false;
+    }
+    app_note("think: view open #%d (%d B live=%d)", i, (int)g_msgs[i].think_len, (int)live);
+}
+
+static void think_view_close(void)
+{
+    if (g_think_open < 0)
+        return;
+    app_note("think: view close #%d", g_think_open);
+    g_think_open   = -1;
+    g_think_follow = false;
+    g_think_off    = 0;
+}
+
+/* 浮层滚一行：dir > 0 = 往下（更后面），dir < 0 = 往上（更早）。 */
+static void think_view_scroll(int dir)
+{
+    int i = g_think_open;
+    const char *s;
+    size_t len, off;
+    int w = (int)THINK_BODY_W;
+
+    if (i < 0 || i >= g_count)
+        return;
+    s = msg_think(i);
+    len = strlen(s);
+    if (!len)
+        return;
+    off = g_think_off;
+    if (off > len)
+        off = len;
+    while (off > 0 && ((unsigned char)s[off] & 0xC0) == 0x80)
+        --off;
+
+    if (dir > 0) {
+        size_t nb = text_next_line_bytes(s + off, w);
+
+        if (!nb)
+            return;
+        off += nb;
+        if (off > len)
+            off = len;
+        g_think_off = off;
+        g_think_follow = (text_line_count(s + off, w) <= think_view_rows());
+    } else {
+        if (off == 0)
+            return;
+        g_think_off    = think_prev_line(s, w, off);
+        g_think_follow = false;
+    }
+}
+
+/* 正在思考的小窗：固定在内容区底部，**不随消息排版**（永远两行高）。 */
+static void think_win_render(void)
+{
+    const char *s;
+    char   title[96], tail[128];
+    int    lh = text_line_h();
+    float  h  = (float)(lh * 2 + 8);
+    float  y0 = (float)W_TOP_CONTENT_B - h - 4.0f;
+    Rect   box = { THINK_WIN_X, y0, THINK_WIN_W, h, 0 };
+    float  tx = THINK_WIN_X + 6.0f, tw = THINK_WIN_W - 12.0f;
+
+    if (g_live_slot < 0 || g_live_slot >= g_count)
+        return;
+    s = msg_think(g_live_slot);
+    if (!s[0])
+        return;
+    w_panel(&box, w_c(C_SLOT_ACC_LT), w_c(C_SLOT_ACCENT));
+    snprintf(title, sizeof title, "正在思考… %d 字 · 点[思考]看完整",
+             (int)g_msgs[g_live_slot].think_len);
+    w_line(tx, y0 + 4.0f, tw, title, w_c(C_SLOT_ACC_DK));
+    think_tail_fit(s, tw, tail, sizeof tail);
+    w_line(tx, y0 + 4.0f + (float)lh, tw, tail, w_c(C_SLOT_FG));
+}
+
+/* 点开后的阅读浮层：完整思考，按行滚动。 */
+static void think_view_render(void)
+{
+    int i = g_think_open;
+    const char *s;
+    char title[80], mark[16], buf[1024];
+    float by = think_body_y(), bb = think_body_b();
+    Rect box = { THINK_VIEW_X, THINK_VIEW_Y, THINK_VIEW_W, THINK_VIEW_H, 0 };
+    int  rows = think_view_rows(), w = (int)THINK_BODY_W;
+    size_t len, off, got;
+
+    if (i < 0 || i >= g_count)
+        return;
+    s = msg_think(i);
+    len = strlen(s);
+    if (!len)
+        return;
+    off = g_think_off;
+    if (off > len)
+        off = len;
+    while (off > 0 && ((unsigned char)s[off] & 0xC0) == 0x80)
+        --off;
+    g_think_off = off;
+
+    w_panel(&box, w_c(C_SLOT_PANEL), w_c(C_SLOT_ACCENT));
+
+    snprintf(title, sizeof title, "思考过程 · %d 字", (int)g_msgs[i].think_len);
+    r_text(&(Rect){ THINK_VIEW_X + 8.0f, THINK_VIEW_Y + 3.0f, THINK_BODY_W - 72.0f,
+                    (float)text_line_h(), 0 }, title, w_c(C_SLOT_ACC_DK));
+    r_text(&(Rect){ THINK_VIEW_X + THINK_VIEW_W - 72.0f, THINK_VIEW_Y + 3.0f, 64.0f,
+                    (float)text_line_h(), 0 }, "[B] 收起", w_c(C_SLOT_FAINT));
+
+    r_clip_push(&(Rect){ THINK_VIEW_X + 2.0f, by, THINK_VIEW_W - 4.0f, bb - by, 0 });
+    got = think_slice(s + off, w, rows, buf, sizeof buf);
+    if (got)
+        w_wrap(THINK_BODY_X, by, THINK_BODY_W, buf, w_c(C_SLOT_FG), text_line_h());
+    r_clip_pop();
+
+    /* 底部一行：操作提示 + 上下还有没有更多 */
+    w_line(THINK_VIEW_X + 8.0f, bb + 3.0f, THINK_BODY_W - 44.0f,
+           "[↑↓ / 摇杆] 翻看", w_c(C_SLOT_MUTED));
+    mark[0] = '\0';
+    if (off > 0)
+        snprintf(mark + strlen(mark), sizeof mark - strlen(mark), "↑");
+    if (off + got < len)
+        snprintf(mark + strlen(mark), sizeof mark - strlen(mark), "↓");
+    if (mark[0])
+        r_text(&(Rect){ THINK_VIEW_X + THINK_VIEW_W - 40.0f, bb + 3.0f, 32.0f,
+                        (float)text_line_h(), 0 }, mark, w_c(C_SLOT_ACC_DK));
 }
 
 static int wrap_count(float *y, float x, float w, const char *s,
@@ -771,7 +1129,9 @@ static int body_code(const char *p, const char *end,
 
     while (p < end) {
         const char *e = ln_end(p);
-        char  tmp[CHAT_AITXT + 8];
+        /* static：CHAT_AITXT 涨到 8.4KB 后放栈上太深（body_layout→body_code
+         * 本来就在一条有名的深链里）；渲染单线程、不递归，静态安全。 */
+        static char tmp[CHAT_AITXT + 8];
         size_t n = (size_t)(e - p);
 
         if (n >= sizeof tmp)
@@ -788,10 +1148,18 @@ static int body_code(const char *p, const char *end,
 
         if (draw) {
             /* 底色 + 左侧竖条：一眼能看出"这是代码，不是我说的话"。
-             * 只在围栏内画，不画外层大框 —— 大框会和消息左侧色带打架。 */
-            r_rect(&(Rect){ x, y, w, (float)(sub * lh), 0 }, w_c(C_SLOT_PANEL));
-            r_rect(&(Rect){ x, y, 2.0f, (float)(sub * lh), 0 }, w_c(C_SLOT_ACCENT));
-            w_wrap(x + 8.0f, y, w - 10.0f, tmp, w_c(C_SLOT_FG), lh);
+             * 只在围栏内画，不画外层大框 —— 大框会和消息左侧色带打架。
+             * ★ 2026-12-20：只画落在阅读区里的行。长代码块（HTML 代码框可达
+             *   8KB、200 多行）每帧全画会明显拖帧 —— 上面的行/下面看不到的
+             *   行本来就被裁剪框裁掉，画了也看不见。计数不受影响。 */
+            float y1 = y + (float)(sub * lh);
+
+            if (y1 > (float)W_TOP_CONTENT_Y &&
+                y < (float)W_TOP_CONTENT_B) {
+                r_rect(&(Rect){ x, y, w, (float)(sub * lh), 0 }, w_c(C_SLOT_PANEL));
+                r_rect(&(Rect){ x, y, 2.0f, (float)(sub * lh), 0 }, w_c(C_SLOT_ACCENT));
+                w_wrap(x + 8.0f, y, w - 10.0f, tmp, w_c(C_SLOT_FG), lh);
+            }
         }
         y += (float)(sub * lh);
         lines += sub;
@@ -972,11 +1340,70 @@ static int body_table(const char *start, const char *end,
     return lines;
 }
 
+/* ★★ 2026-12-20：MSG_CODE 的绘制 —— 带「文件名 + ▶ 运行」头行的代码框。
+ *   行数 = 1（头行）+ body_code 的内容行数；draw=false(probe) 与 draw=true
+ *   走同一个函数，高度不会漂（漂一行就会叠到下一条消息上 —— 这是 12-18 修过的老坑）。 */
+static int body_code_card(int i, float x, float y_in, float w,
+                          bool draw, float *y_out)
+{
+    const int   lh = text_line_h();
+    const char *s  = g_msgs[i].text;
+    const bool  runnable = g_msgs[i].fpath[0] != '\0';
+    float y = y_in;
+    int   lines = 0;
+
+    if (draw) {
+        const char *rl = runnable ? run_btn_text() : NULL;
+        int         tw = rl ? text_width(rl) : 0;
+        float       bw = (float)tw + 12.0f;
+        float       bx = x + w - bw - 2.0f;
+        Rect        hb = { x, y, w, (float)lh, 0 };
+
+        r_rect(&hb, w_c(C_SLOT_ACC_LT));
+        r_frame_rect(&hb, w_c(C_SLOT_ACCENT), 1);
+        r_text(&(Rect){ x + 6.0f, y + 1.0f,
+                        w - (float)(rl ? tw + 26 : 12), (float)lh, 0 },
+               g_msgs[i].label[0] ? g_msgs[i].label : "?",
+               w_c(C_SLOT_ACC_DK));
+        if (rl) {
+            Rect br = { bx, y + 2.0f, bw, (float)(lh - 4), 0 };
+
+            r_rect(&br, w_c(C_SLOT_ACCENT));
+            r_text(&(Rect){ br.x + 6.0f,
+                            y + 2.0f + ((float)(lh - 4) - 16.0f) / 2.0f,
+                            (float)tw, 16.0f, 0 },
+                   rl, w_c(C_SLOT_BG));
+
+            /* 头行（那颗按钮）**完整**在阅读区里 → 下屏才出现可点的那颗。
+             * 滚到上面/下面看不到它的时候，这里不算 —— 下屏也就没有按钮。 */
+            if (y >= (float)W_TOP_CONTENT_Y &&
+                y + (float)lh <= (float)W_TOP_CONTENT_B) {
+                g_run_shown = true;
+                snprintf(g_run_label, sizeof g_run_label, "%s",
+                         g_msgs[i].label);
+                snprintf(g_run_path, sizeof g_run_path, "%s",
+                         g_msgs[i].fpath);
+            }
+        }
+    }
+    y += (float)lh;
+    lines += 1;
+
+    lines += body_code(s, s + strlen(s), x, y, w, draw, &y);
+    if (y_out)
+        *y_out = y;
+    return lines;
+}
+
 /* 正文（不含 badge）。返回行数。 */
 static int body_layout(int i, float x, float y_in, float w,
                        bool draw, float *y_out)
 {
     static char para[CHAT_AITXT + 64];   /* 拼连续普通行；static 避开深栈 */
+
+    /* ★ 2026-12-20：file.write 写出的 HTML 走独立代码框消息（见 push_html_card） */
+    if (g_msgs[i].kind == MSG_CODE)
+        return body_code_card(i, x, y_in, w, draw, y_out);
     const char *s = g_msgs[i].text;
     const RColor fg = kind_color(g_msgs[i].kind);
     const int lh = text_line_h();
@@ -1126,24 +1553,27 @@ static int body_layout(int i, float x, float y_in, float w,
                 p = (*e == '\n') ? e + 1 : e;
             }
 
+            /* ★★ 2026-12-18：徽章**独占一行**，不再和首段拼成一条。
+             *
+             *   原来是 `"%s %s"`（徽章 + 空格 + 正文）拼给 w_wrap。两处毛病：
+             *   1) 行数在两条路上各算一遍 —— census 用 text_line_count、
+             *      绘制用 w_wrap 的返回值。差一行，后一条消息就会压到前一条
+             *      上；真机上看到的"顶上两行字叠印"就是这个。
+             *   2) 用户消息（"我"）和正文挤在同一行，一眼分不清谁在说话。
+             *   独占一行之后：高度 = lh（徽章）+ 正文行数 × lh，量与画同源。 */
             if (!badge_done) {
-                static char withb[CHAT_AITXT + 96];
-
-                snprintf(withb, sizeof withb, "%s %s",
-                         kind_badge(g_msgs[i].kind), para);
                 if (draw)
-                    y = w_wrap(x, y, w, withb, fg, lh);
-                else
-                    y += (float)(text_line_count(withb, (int)w) * lh);
-                lines += text_line_count(withb, (int)w);
+                    w_wrap(x, y, w, kind_badge(g_msgs[i].kind),
+                           kind_color(g_msgs[i].kind), lh);
+                y += (float)lh;
+                lines += 1;
                 badge_done = true;
-            } else {
-                if (draw)
-                    y = w_wrap(x, y, w, para, fg, lh);
-                else
-                    y += (float)(text_line_count(para, (int)w) * lh);
-                lines += text_line_count(para, (int)w);
             }
+            if (draw)
+                y = w_wrap(x, y, w, para, fg, lh);
+            else
+                y += (float)(text_line_count(para, (int)w) * lh);
+            lines += text_line_count(para, (int)w);
             /* TEMP-CHECK：最后一条消息在内存里到底有多长（判断是文本被截，
              * 还是解析出错）。长度变化才打，不会刷屏。 */
 
@@ -1169,19 +1599,17 @@ static int msg_layout(int i, float x, float y_in, float w, bool draw,
         float probe = y_in;
         int   sub   = body_layout(i, x, y_in, w, false, &probe);
 
-        if (g_msgs[i].think[0]) {
+        /* ★★ 2026-12-27：思考正文不再内联画进消息流（浮层负责显示，见
+         *   think_win_render / think_view_render）。消息里只留一行折叠标题，
+         *   所以思考写多长都不会改变这条消息的高度。 */
+        if (think_header_shown(i)) {
             char hdr[72];
+
             open = think_is_open(i);
             snprintf(hdr, sizeof hdr, S(S0101),
-                     (int)strlen(g_msgs[i].think),
-                     open ? "▾" : S(S0102));
+                     (int)g_msgs[i].think_len,
+                     open ? " ▼" : " ▶");
             sub += wrap_count(&probe, x, w, hdr, w_c(C_SLOT_MUTED), false);
-            if (open) {
-                char shown[THINK_SHOW_BYTES + 48];
-                think_display(g_msgs[i].think, shown, sizeof shown);
-                sub += wrap_count(&probe, x + 10.0f, w - 10.0f, shown,
-                                  w_c(C_SLOT_MUTED), false);
-            }
         }
         n = sub;
     }
@@ -1197,19 +1625,14 @@ static int msg_layout(int i, float x, float y_in, float w, bool draw,
 
     y = body_layout(i, x, y, w, true, &y);
 
-    if (g_msgs[i].think[0]) {
+    if (think_header_shown(i)) {
         char hdr[72];
+
         open = think_is_open(i);
         snprintf(hdr, sizeof hdr, S(S0101),
-                 (int)strlen(g_msgs[i].think),
-                 open ? "▾" : S(S0102));
+                 (int)g_msgs[i].think_len,
+                 open ? " ▼" : " ▶");
         y = w_wrap(x, y, w, hdr, w_c(C_SLOT_MUTED), text_line_h());
-        if (open) {
-            char shown[THINK_SHOW_BYTES + 48];
-            think_display(g_msgs[i].think, shown, sizeof shown);
-            y = w_wrap(x + 10.0f, y, w - 10.0f, shown,
-                       w_c(C_SLOT_MUTED), text_line_h());
-        }
     }
 
     if (y_out)
@@ -1233,7 +1656,10 @@ static int msg_lines(int i)
 /* 阅读区的可视高度（像素，不含顶部标题条与底部状态行）。 */
 static float view_px(void)
 {
-    return (float)(W_TOP_CONTENT_B - text_line_h() - W_TOP_CONTENT_Y);
+    /* 2026-12-18：与 render_top 的 bottom 对齐（原来这里多减了一行
+     * text_line_h()，滚到最底时最后一行会被裁掉半行 —— 用户看到的
+     * 就是"有字被切掉"）。阅读区就是 [W_TOP_CONTENT_Y, W_TOP_CONTENT_B)。 */
+    return (float)(W_TOP_CONTENT_B - W_TOP_CONTENT_Y);
 }
 
 /* 全部消息排成一列的总高度（像素）。 */
@@ -1333,7 +1759,10 @@ static int push_msg_ts(MsgKind kind, const char *text, bool in_ctx,
                        unsigned ts)
 {
     if (g_count >= CHAT_MAX) {
-        /* 满了就挤掉最旧的：屏幕本来就放不下更早的内容 */
+        /* 满了就挤掉最旧的：屏幕本来就放不下更早的内容。
+         * ★ 2026-12-27：先放掉被挤掉那条的思考缓冲（动态分配的）；
+         *   搬移后末槽会留一份**重复指针**，下面初始化时只清字段、不 free。 */
+        msg_think_clear(0);
         memmove(g_msgs, g_msgs + 1, sizeof(Msg) * (CHAT_MAX - 1));
         g_count = CHAT_MAX - 1;
 
@@ -1358,7 +1787,11 @@ static int push_msg_ts(MsgKind kind, const char *text, bool in_ctx,
     }
     snprintf(g_msgs[g_count].text, CHAT_AITXT, "%s", text);
     g_msgs[g_count].kind = kind;
-    g_msgs[g_count].think[0] = '\0';
+    g_msgs[g_count].label[0] = '\0';
+    g_msgs[g_count].fpath[0] = '\0';
+    g_msgs[g_count].think     = NULL;
+    g_msgs[g_count].think_cap = 0;
+    g_msgs[g_count].think_len = 0;
     g_msgs[g_count].skip = !in_ctx;
     g_msgs[g_count].ts = ts;
     text_changed(g_count);
@@ -1373,6 +1806,85 @@ static int push_msg_ts(MsgKind kind, const char *text, bool in_ctx,
 static int push_msg(MsgKind kind, const char *text, bool in_ctx)
 {
     return push_msg_ts(kind, text, in_ctx, (unsigned)time(NULL));
+}
+
+/* 文件名是不是 .html / .htm（大小写不敏感；结尾匹配，不认 "a.html.bak"）。 */
+static bool name_is_html(const char *n)
+{
+    static const char *const EXT[2] = { ".html", ".htm" };
+
+    if (!n)
+        return false;
+    for (int e = 0; e < 2; ++e) {
+        size_t el = strlen(EXT[e]);
+        size_t nl = strlen(n);
+        size_t i;
+
+        if (nl <= el)
+            continue;
+        for (i = 0; i < el; ++i) {
+            char c = n[nl - el + i];
+
+            if (c >= 'A' && c <= 'Z')
+                c = (char)(c - 'A' + 'a');
+            if (c != EXT[e][i])
+                break;
+        }
+        if (i == el)
+            return true;
+    }
+    return false;
+}
+
+/* ★★ 2026-12-20：AI 用 file.write 写出的 HTML → 对话里的一条**代码框**
+ *   消息（MSG_CODE，带文件名头行和「▶ 运行」）。用户原话：「它那个 HTML
+ *   文件没有写出一个代码框一样的感觉，和现在的 AI 智能体一样搞出一个
+ *   代码框的感觉」。
+ *
+ *   为什么是独立一条消息而不是拼进 AI 回复正文：
+ *     ① 拼进去会被 push_reply_chunks 的 1KB 切点从代码中间劈开 ——
+ *        一个代码框变成两三条气泡，后半截还没了底色；
+ *     ② 正文会进上下文（skip=false）。把 8KB HTML 挂进下一轮请求等于
+ *        白烧几 KB token。代码框走 skip=true：只给人看 —— 模型自己知道
+ *        它写了什么，结果由 [act] 那条系统说明回灌。
+ *
+ *   超过 CHAT_AITXT 时显式截断并写在代码框最后一行（绝不静默截断）。
+ *   当前 CHAT_AITXT=8448、内容上限 8192 + 注释 200 以内，正常走不到截断。 */
+static void push_html_card(const char *name, const char *content, unsigned ts)
+{
+    static char buf[CHAT_AITXT];
+    static char note[192];
+    size_t len = strlen(content);
+    char   path[192];
+    const char *base = strrchr(name, '/');
+    int idx;
+
+    if (actions_name_is_abs(name))
+        snprintf(path, sizeof path, "%s", name);
+    else
+        snprintf(path, sizeof path, "%s/%s", actions_dir(), name);
+
+    if (len + sizeof note + 2 >= sizeof buf) {
+        size_t keep = sizeof buf - sizeof note - 2;
+
+        while (keep > 0 && ((unsigned char)content[keep] & 0xC0) == 0x80)
+            --keep;
+        snprintf(note, sizeof note, S(S1036), (int)len, (int)keep);
+        memcpy(buf, content, keep);
+        buf[keep] = '\n';
+        snprintf(buf + keep + 1, sizeof buf - keep - 1, "%s", note);
+    } else {
+        memcpy(buf, content, len + 1);
+    }
+
+    idx = push_msg_ts(MSG_CODE, buf, false, ts);
+    snprintf(g_msgs[idx].label, sizeof g_msgs[idx].label, "%s",
+             base ? base + 1 : name);
+    snprintf(g_msgs[idx].fpath, sizeof g_msgs[idx].fpath, "%s", path);
+    text_changed(idx);
+    reanchor();
+    app_note("chat: html card %s (%d B)%s", g_msgs[idx].label, (int)len,
+             len + sizeof note + 2 >= CHAT_AITXT ? " truncated" : "");
 }
 
 /* --------------------------------------------------------------------------
@@ -1636,7 +2148,7 @@ static void asr_apply(const AsrResult *src, size_t n)
          * 这与 do_send 的失败分支是同一条规矩（那里早就这么做了）：
          * 状态行只有 384px，**理由全文一律走对话流**（w_wrap 会折行）。 */
         {
-            char why[CHAT_AITXT];
+            char why[512];
             if (r.ok)
                 snprintf(why, sizeof why, S(S0760),
                          (unsigned)n);
@@ -1855,6 +2367,29 @@ static void copy_run(void)
     snprintf(g_input, CHAT_TEXT, "%s", tmp);
     app_status_set(n >= sizeof tmp - 1 ? S(S0990) : S(S0989), (int)n);
     app_note("chat: copy code %d bytes to input", (int)n);
+}
+
+/* ---- 「选项」面板第 6 行：回到底部（2026-12-18）----
+ *
+ * 用户要的：「添加一个按钮，可以直接滚到最底下」。
+ * 3DS 只有下屏能摸，所以按钮放在下屏的选项面板里（dock 的宿主回调）。
+ *
+ * 滚到最新 = scroll_to_newest()，并且把 g_follow 重新置 true ——
+ * scroll_to_newest 自己只管 g_top_px，g_follow 还是"正在读上面"的旧值；
+ * 不置回来的话，下一次流式增量 reanchor 不会跟到底，视口会停在半路。 */
+static bool jump_at_bottom(void)
+{
+    return at_newest();
+}
+
+static void jump_to_bottom(void)
+{
+    bool was = at_newest();
+
+    scroll_to_newest();
+    g_follow = true;
+    app_status_set(S(was ? S1031 : S1029));   /* 已在最新 / 回到底部 */
+    app_note("chat: jump to bottom (was_bottom=%d)", (int)was);
 }
 
 static void do_send(void)
@@ -2207,22 +2742,43 @@ static bool on_delta(const char *delta, bool reasoning, void *user)
      * 思考动辄几百上千字，会把正文的 1KB 上限直接吃光 —— 那才是真事故：
      * 答案是空的，界面上却有一大段字。 */
     if (reasoning) {
-        char  *dst = g_msgs[g_live_slot].think;
-        size_t tn  = strlen(dst);
-
-        if (tn + n < CHAT_THINK_MAX) {
-            memcpy(dst + tn, delta, n);
-            dst[tn + n] = '\0';
-            text_changed(g_live_slot);
+        /* ★★ 2026-12-27：**思考不再有固定上限**。
+         *   msg_think_append 按需 realloc（初始 4KB，翻倍扩容），长任务思考写到
+         *   内存用尽为止；只有内存真的不够时才失败：保留已有内容 + 记一笔 OOM，
+         *   不崩、也不把流掐断。 */
+        if (msg_think_append(g_live_slot, delta, n)) {
+            /* ★★ 2026-12-27 第二轮：不再 text_changed / reanchor —— 思考正文走
+             *   顶屏浮层（小窗 / 阅读页），不进消息排版，思考再长也不会把内容
+             *   顶走或触发滚动。浮层正开着（且跟着尾巴）时让它跟到最新。 */
+            if (g_think_open == g_live_slot)
+                think_view_follow();
+        } else if (!g_think_oom_note) {
+            g_think_oom_note = true;
+            app_note("think: OOM at %d bytes", (int)g_msgs[g_live_slot].think_len);
+            app_status_set("内存不足，思考内容停止记录（正文不受影响）");
         }
         /* 流式收思考期间那块自动展开（think_is_open 会认这个标志）——
          * 真机上思考可能持续好几秒，这段时间屏幕不能是一片空白。 */
         g_live_thinking = true;
-        reanchor();
     } else {
         char *dst = g_msgs[g_live_slot].text;
 
-        if (g_live_len + n < CHAT_AITXT) {
+        /* 正文开始 = 思考阶段结束。**先落标志再 text_changed** —— 折叠标题
+         * （"思考过程（N 字）"）从这一刻起回到消息流里，行数缓存要按
+         * "有标题"的那份重算（流式思考期间标题不画，见 think_header_shown）。 */
+        g_live_thinking = false;
+
+        /* ★★ 2026-12-27：这里原来卡在 REPLY_CHUNK+1(1024) —— 流式正文超 1023 字节后
+         *   **后面的增量全被丢掉**，屏上正文停在 1023 字节像个死机（真机实测）。
+         *   放宽到整个槽位 CHAT_AITXT(8448)。结束时 push_reply_chunks 照旧按
+         *   REPLY_CHUNK 切块落盘。 */
+        if (g_live_len + n < (size_t)CHAT_AITXT) {
+            /* ★ 2026-12-18：第一段正文到达时先清掉占位文案（「正在思考…」/
+             * 它的计时版，见 do_real_send 与 live_wait_beat）再写 ——
+             * 否则增量会拼在占位后面。空增量（n == 0）不清：
+             * 那会把占位抹成一个空泡泡，反而不如留着。 */
+            if (g_live_len == 0 && n > 0)
+                dst[0] = '\0';
             memcpy(dst + g_live_len, delta, n);
             g_live_len += n;
             dst[g_live_len] = '\0';
@@ -2231,8 +2787,6 @@ static bool on_delta(const char *delta, bool reasoning, void *user)
             /* 滚到底：新内容出现却要手动翻，是最招人烦的 */
             reanchor();
         }
-        /* 正文开始 = 思考阶段结束 */
-        g_live_thinking = false;
 
         /* 长度轨迹只记**正文**：把思考的长度混进来的话，
          * "文本在增长"这条证据会变得含糊（思考一停数字就不动了）。 */
@@ -2297,11 +2851,19 @@ static int reply_max_tokens(void)
      *
      *   加的量按档位递增：推理长度本来就随档位涨（low 常见 200~400 token，
      *   high 能到 1000+）。多出来的这部分不占请求体（max_tokens 就是个整数），
-     *   只是允许模型想得更久。 */
+     *   只是允许模型想得更久。
+     *
+     * ★ 2026-12-18：700/1000/1300 → 1000/2200/5000。原因有二：
+     *   ① "高"这一档现在真的是 max（见 chatapi.c thinking_json 的说明），
+     *      推理量比原来那个被服务端等同于 medium 的 "high" 大得多；
+     *   ② 用户要 AI 写 HTML/代码（file.write 8KB 上限）—— 正文也在
+     *      同一个 max_tokens 里，给思考留不够就会把答案挤成半截。
+     *   EXTRA 表与 chatapi.c 的档位一一对应（1=低 2=中 3=高）。 */
     if (app_cfg()->ai.thinking > 0) {
+        static const int EXTRA[4] = { 0, 1000, 2200, 5000 };
         int lvl = app_cfg()->ai.thinking;
-
-        base += 700 + (lvl > 3 ? 3 : lvl - 1) * 300;
+        if (lvl > 3) lvl = 3;
+        base += EXTRA[lvl];
     }
     return base;
 }
@@ -2403,6 +2965,26 @@ static size_t build_sysprompt(char *sp, size_t cap, const char **adoc,
         int lang = (rl == 0) ? uistr_lang() : (rl - 1);
         int n = snprintf(sp + spn, cap - spn, "%s\n\n",
                          lang ? "Reply in English." : "Reply in Chinese.");
+        if (n > 0 && spn + (size_t)n < cap)
+            spn += (size_t)n;
+    }
+
+    /* ---- 当前安全等级（2026-12-18）----
+     *
+     * 为什么不写：模型不知道用户把等级调到了哪一档 —— 手册里那张 L0-L5
+     * 表是**静态规则**，它没法从中读出"现在适用哪一条"。真机上用户的
+     * 原话：已经把等级开到 L5，它仍回「沙箱是设备代码里写死的，我没有
+     * 越过它的入口」，然后只肯写 out/ 里的 TXT。
+     * 这一行就是告诉它"现在这一档能做什么"，与手册的规则表配成一对。
+     *
+     * 选语言跟手册一致（uistr_lang）：手册是中文的，规则表也是中文，
+     * 这条注解用同一种语言读起来才对得上。 */
+    {
+        int         lvl  = app_cfg()->security.current_level;
+        const char *hint = (lvl >= 5) ? S(S1032)
+                         : (lvl == 4) ? S(S1033) : S(S1034);
+        int n = snprintf(sp + spn, cap - spn, hint, lvl);
+
         if (n > 0 && spn + (size_t)n < cap)
             spn += (size_t)n;
     }
@@ -2514,20 +3096,28 @@ static void do_real_send(void)
     app_note("ctx: history=%d/%d sys=%d mt=%d doc=%s", n_turns - from, keep, (int)spn, mt, adoc);
 
     if (want_stream) {
-        /* 流式：占位槽从空开始，回调往里长。
-         * 清掉「正在问…」—— 留着的话第一段增量会拼在它后面。 */
+        /* 流式：增量直接长进占位槽。
+         *
+         * ★★ 2026-12-18：**不再**在发请求前把占位文案清空。
+         *
+         *   原来这里 `text[0] = '\0'`，理由是"留着的话第一段增量会拼在它后面"。
+         *   代价是首字节到之前屏上只剩一个**空的 AI 气泡** —— 而 do_real_send
+         *   是阻塞的，这期间没有任何东西会重画它。用户看到的就是"回到对话页，
+         *   一个空泡泡卡了好几秒"。现在占位文案一直留着（还被心跳写成
+         *   「正在思考… Ns」，见 live_wait_beat），第一段正文到达时由 on_delta
+         *   自己把它清掉。 */
         g_live_slot  = g_pending_slot;
         g_live_len   = 0;
         g_live_count = 0;
         g_live_trace = 0;
         g_live_snap  = 0;
+        g_live_thinking  = false;
+        g_think_oom_note = false;
         /* g_live_cancel 已在函数开头清过（见那里的注释：两条路共用） */
         g_live_tick  = svcGetSystemTick();
         if (g_live_slot >= 0 && g_live_slot < g_count) {
             /* 占位转正：内容马上要长进来，它从现在起是 AI 真的说过的话 */
-            g_msgs[g_live_slot].text[0] = '\0';
             g_msgs[g_live_slot].skip    = false;
-            text_changed(g_live_slot);
         }
 
         ok = chat_completion_stream(p->name,
@@ -2536,6 +3126,13 @@ static void do_real_send(void)
                                     g_key, &cx, g_pending_text,
                                     on_delta, NULL, &res);
         g_live_slot = -1;
+        /* 流结束（正常/失败/叫停都走这）：思考阶段标志归零；若刚才一直在想
+         * （还没收过正文），折叠标题现在才该出现 → 让这条消息重排。 */
+        if (g_live_thinking) {
+            g_live_thinking = false;
+            if (g_pending_slot >= 0 && g_pending_slot < g_count)
+                text_changed(g_pending_slot);
+        }
         stream_ok = ok;
 
         /* 叫停过的这一轮：ok 仍是 true（收多少算多少），但界面上得说清
@@ -2547,23 +3144,51 @@ static void do_real_send(void)
             app_note("live: stopped by user, kept=%d bytes", (int)g_live_len);
         }
 
+        /* ★★ 2026-12-18：等首字节时按 B 叫停 —— 传输被中止（curl 回负值
+         *   CURLE_ABORTED_BY_CALLBACK），和"流里按 B"是同一件事，不是失败。
+         *   不在这里收口的话它会掉进下面的"退回非流式"，反手再发一条完整
+         *   请求（还要等满 60 秒）—— 正好和"别继续了"相反。
+         *   按叫停收尾：后面的路和流里叫停完全同一条。 */
+        if (!ok && g_live_cancel && res.http_code < 0) {
+            app_note("stream: aborted by user while waiting (kept=%d bytes)",
+                     (int)g_live_len);
+            ok        = true;
+            stream_ok = true;       /* 与"流里叫停"同口径（见上） */
+            res.stopped = true;
+            res.error[0] = '\0';
+        }
+
         if (!ok) {
             /* 退回非流式。理由要记下来 —— "为什么这条没流式"是个会被问的问题。
              * 前缀用 "chat: stream" 而不是 "chat:"，免得和"最终结果"那条
              * 混在一起：验收脚本会按前缀抓记录，两条同前缀会互相污染。 */
-            app_note("stream: failed http=%d %s -> fallback",
+            app_note("stream: failed http=%d %s",
                      res.http_code, res.error[0] ? res.error : "?");
-            boot_mark("http", "stream fallback http=%d err=%s",
-                      res.http_code, res.error);
             /* 占位槽在我们手里被清空了，恢复成占位文案，免得空一条看起来像 bug */
             if (g_pending_slot >= 0 && g_pending_slot < g_count) {
                 snprintf(g_msgs[g_pending_slot].text, CHAT_AITXT, "%s", S(S0120));
                 text_changed(g_pending_slot);
             }
-            ok = chat_completion(p->name,
-                                 g_model[0] ? g_model : NULL,
-                                 app_cfg()->ai.thinking,
-                                 g_key, &cx, g_pending_text, &res);
+
+            /* ★★ 2026-12-18：**服务端已经回了 4xx 的失败不再退回非流式。**
+             *
+             *   400/401/403/404 是请求本身的问题 —— 退回非流式的 body 一个
+             *   字节都没变，重发必然同样失败。代价是真金白银的时间：
+             *   真机实测 400 时流式 1.6 秒失败、退回后又等 2.97 秒，合计
+             *   4.6 秒主循环被挡在 do_real_send 里纹丝不动 —— 用户的原话是
+             *   "确认之后回到主页面，那个地方卡顿了好久"。
+             *   只有传输层没走通（curl 返回负值）或对面 5xx 才值得换条路再试。 */
+            if (!(res.http_code >= 400 && res.http_code < 500)) {
+                boot_mark("http", "stream fallback http=%d err=%s",
+                          res.http_code, res.error);
+                ok = chat_completion(p->name,
+                                     g_model[0] ? g_model : NULL,
+                                     app_cfg()->ai.thinking,
+                                     g_key, &cx, g_pending_text, &res);
+            } else {
+                app_note("stream: http=%d 是客户端错误，不再退回非流式重发",
+                         res.http_code);
+            }
         }
     } else {
         ok = chat_completion(p->name,
@@ -2588,7 +3213,9 @@ static void do_real_send(void)
              * 缓冲放静态区：CHAT_REPLY_MAX 是 2KB，叠加在 send 路径的
              * 栈上不合适（这条路径的栈深已经很有名了）。 */
             static char clean[CHAT_REPLY_MAX];
-            ActionReq   req;
+            /* ★ 2026-12-18：req 挪到静态区 —— ACT_TEXT_MAX 涨到 8KB 之后
+             * 它整个结构体 8KB+，放栈上等于给这条本来就深的调用链再加一座山。 */
+            static ActionReq req;
             ActionId    act;
 
             /* ★ 解析之前先把**当前**等级喂进去（2026-12-04）。
@@ -2602,9 +3229,12 @@ static void do_real_send(void)
              *
              * 判空放在这里：`res` 是 static，chat_completion 每轮会清，
              * 所以"这一轮没思考"就是空串 —— 空串不该把上一轮的思考留下来。 */
-            if (res.reasoning[0]) {
-                snprintf(g_msgs[g_pending_slot].think, CHAT_THINK_MAX,
-                         "%s", res.reasoning);
+            /* ★ 2026-12-27：流式期间 on_delta 已经把思考写进**动态缓冲**（无上限）。
+             *   res.reasoning 仍是 8KB 固定缓冲（ChatResult 内）—— 只在"这条还没
+             *   收到任何思考"时拿它兜底（典型是非流式回退那条路），
+             *   否则会用截断版覆盖掉流式收到的完整版。 */
+            if (res.reasoning[0] && g_msgs[g_pending_slot].think_len == 0) {
+                msg_think_set(g_pending_slot, res.reasoning);
                 text_changed(g_pending_slot);
             }
 
@@ -2643,6 +3273,16 @@ static void do_real_send(void)
                 g_action_ready = true;
                 app_note("action: parsed %s name=%s",
                          actions_verb(act), req.name[0] ? req.name : "-");
+
+                /* ★ 2026-12-20：file.write 写 HTML → 对话里补一条代码框消息
+                 *   （带「▶ 运行」）。用户要的就是"像现代 AI 智能体那样把
+                 *   生成的网页/代码框出来，滚到它就能点运行"。 */
+                if (act == ACT_FILE_WRITE && name_is_html(req.name) &&
+                    req.text[0])
+                    push_html_card(req.name, req.text,
+                                   g_pending_slot >= 0 && g_pending_slot < g_count
+                                       ? g_msgs[g_pending_slot].ts
+                                       : (unsigned)time(NULL));
             }
         } else {
             /* 显式截断拷贝，不用 snprintf：错误文案比槽位长是正常情况 */
@@ -2740,8 +3380,7 @@ static void do_real_send(void)
  *   而 SWKBD_TYPE_WESTERN 在日版机器上还会关掉假名输入，中文打不出来。
  *   这个函数保留作**备用**：将来若要"长文本编辑/粘贴"这种整块替换的场景，
  *   swkbd 的分页/符号表比自绘键盘更省事。保留但暂时无调用点，
- *   所以标 unused 避免 -Werror=unused-function。 */
-__attribute__((unused))
+ *   2026-12-26：输入法底栏的「输入法切换」会调起它（系统输入法那一档）。 */
 static void open_keyboard(void)
 {
     SwkbdState swkbd;
@@ -2873,7 +3512,7 @@ static void export_history(void)
 static bool any_think(void)
 {
     for (int i = 0; i < g_count; ++i)
-        if (g_msgs[i].think[0])
+        if (g_msgs[i].think_len)
             return true;
     return false;
 }
@@ -2881,12 +3520,20 @@ static bool any_think(void)
 static bool think_find(int from, int dir, int *out)
 {
     for (int i = from; i >= 0 && i < g_count; i += dir) {
-        if (g_msgs[i].think[0]) {
+        if (g_msgs[i].think_len) {
             *out = i;
             return true;
         }
     }
     return false;
+}
+
+/* ★★ 2026-12-27 第二轮：展开/收起改成**阅读浮层**（think_view_render），
+ *   不再把思考正文内联进消息流 —— 所以这里不再 text_changed / reanchor
+ *   （消息高度不变）。正在流式思考的那条打开时贴着尾巴看。 */
+static bool think_is_live(int i)
+{
+    return i == g_live_slot && g_live_thinking;
 }
 
 static void think_step(int dir)
@@ -2899,22 +3546,18 @@ static void think_step(int dir)
     }
 
     if (g_think_open >= 0 && think_find(g_think_open + dir, dir, &i)) {
-        g_think_open = i;
+        think_view_open(i, think_is_live(i));
     } else if (g_think_open >= 0) {
-        g_think_open = -1;          /* 走到头 = 收起 */
+        think_view_close();          /* 走到头 = 收起 */
         app_status_set(S(S0142));
         return;
     } else if (think_find((dir > 0) ? 0 : g_count - 1, dir, &i)) {
-        g_think_open = i;           /* 收着的时候：按方向从一头开始 */
+        think_view_open(i, think_is_live(i));
     } else {
         return;
     }
 
-    /* 展开会改变这条消息的行数，缓存必须失效，否则滚动预算算的是旧高度 */
-    text_changed(g_think_open);
-    reanchor();
-    app_status_set(S(S0143),
-                   (int)strlen(g_msgs[g_think_open].think));
+    app_status_set(S(S0143), (int)g_msgs[g_think_open].think_len);
 }
 
 /* 点按钮：开/关**最新**那一条 —— 用户绝大多数时候关心的就是刚回的那句。 */
@@ -2927,16 +3570,13 @@ static void think_toggle_latest(void)
         return;
     }
     if (g_think_open >= 0) {
-        g_think_open = -1;
+        think_view_close();
         app_status_set(S(S0142));
         return;
     }
     if (think_find(g_count - 1, -1, &i)) {
-        g_think_open = i;
-        text_changed(i);
-        reanchor();
-        app_status_set(S(S0144),
-                       (int)strlen(g_msgs[i].think));
+        think_view_open(i, think_is_live(i));
+        app_status_set(S(S0144), (int)g_msgs[i].think_len);
     }
 }
 
@@ -2954,7 +3594,27 @@ static void hist_cb(bool mine, const char *text, unsigned ts, void *user)
      *   最近说的那些反而被挡在门外 —— 用户重启后看到满屏老对话，
      *   会以为"新的丢了"。push_msg 本来就有"满了挤掉最旧"的逻辑，
      *   交给它处理，留下的自然是最后 24 条。 */
-    push_msg_ts(mine ? MSG_ME : MSG_AI, text, true, ts);
+    if (!mine) {
+        /* ★ 2026-12-20：历史里存的模型原文还带着 [[ACT:...]]。
+         *   以前恢复时原样显示 —— 重启后屏幕上是一串协议标记加整段 HTML。
+         *   现在统一过一遍 actions_parse：剥掉标记只留正文；
+         *   file.write 写 HTML 的那条顺手重建成「正文 + 代码框」两条消息
+         *   （和刚生成时的样子一致，重启后也能看到代码框与运行按钮）。 */
+        static char      hclean[CHAT_AITXT];
+        static ActionReq hreq;
+        ActionId         id = actions_parse(text, hclean, sizeof hclean, &hreq);
+
+        if (id == ACT_FILE_WRITE && name_is_html(hreq.name) && hreq.text[0]) {
+            if (hclean[0])
+                push_msg_ts(MSG_AI, hclean, true, ts);
+            push_html_card(hreq.name, hreq.text, ts);
+            return;
+        }
+        if (hclean[0])
+            push_msg_ts(MSG_AI, hclean, true, ts);
+        return;
+    }
+    push_msg_ts(MSG_ME, text, true, ts);
 }
 
 void chat_reload_project(void)
@@ -2965,7 +3625,10 @@ void chat_reload_project(void)
     chatlog_set_slot(slot);
 
     /* 消息表清空重建。不清的话新任务的历史会**接**在旧任务的后面，
-     * 而那正是用户抱怨的现象（"换项目了但上屏没变"）。 */
+     * 而那正是用户抱怨的现象（"换项目了但上屏没变"）。
+     * ★ 2026-12-27：思考缓冲是堆上动态的，清空前先逐条 free（否则泄漏）。 */
+    for (int i = 0; i < g_count; ++i)
+        msg_think_clear(i);
     g_count       = 0;
     g_top_px      = 0.0f;
     g_think_open  = -1;
@@ -3083,6 +3746,25 @@ static void auto_continue(void)
     app_note("auto: continue #%d", g_auto_seq);
 }
 
+/* ★ 2026-12-20：把"动作结果"那条人话取出来放进对话流（并落一份 [act] 到历史）。
+ *   原来这段只写在 chat_enter 里（从确认屏退回来时才会走到）；
+ *   L5 自动执行不经过确认屏，所以抽出来两条路共用。 */
+static void push_act_event(void)
+{
+    const char *ev = app_act_event_take();
+
+    if (!ev)
+        return;
+    push_msg(MSG_ACTION, ev, false);
+    {
+        char line[ACT_RESULT_MAX + 32];
+
+        snprintf(line, sizeof line, "[act] %s", ev);
+        chatlog_append(false, line, g_msgs[g_count - 1].ts);
+    }
+    app_act_event_clear();
+}
+
 static void chat_enter(void)
 {
     boot_mark("chat_enter", "begin");
@@ -3105,6 +3787,8 @@ static void chat_enter(void)
     dockui_bind_text(g_input, sizeof g_input);
     /* 「选项」面板第 5 行「复制代码」由本屏提供实现（别的屏不该有这一行）。 */
     dockui_opt_set_copy(copy_has, copy_run);
+    /* 第 6 行「回到底部」（2026-12-18）同理 —— 上屏滚到哪儿只有本屏知道。 */
+    dockui_opt_set_jump(jump_at_bottom, jump_to_bottom);
     /* ★ 先定"这次是哪一份历史"，再读它（2026-10-24）。
      *   顺序反了就会读到上一个任务的记录 —— 而读出来的东西看起来完全
      *   正常（就是那个任务聊过的话），没有任何报错，只能靠"上屏没换"
@@ -3122,6 +3806,10 @@ static void chat_enter(void)
     g_live_count = 0;
     g_live_trace = 0;
     g_live_snap = 0;
+    g_live_thinking = false;
+    g_think_open    = -1;   /* 思考阅读浮层：进屏是关着的 */
+    g_think_follow  = false;
+    g_think_off     = 0;
     g_qp_last = -1;         /* R 改的是"这次进屏刚填的那条" */
 
     /* 语音：进屏复位 + 现读配置。
@@ -3220,39 +3908,9 @@ static void chat_enter(void)
     }
 
     /* ★ 动作结果进对话列表（**不进上下文**，in_ctx=false）：
-     *
-     * 为什么要有这一条：结果原来只出现在确认屏上，而那块屏一闪就没了 ——
-     * 过一会儿用户再看对话，屏幕上只有"AI 说要装"和"我好像点了什么"，
-     * 到底装没装、被没被拒，一点痕迹都没有。
-     * 这也是"各个任务在干什么"最直白的那一层：列表里有一条**专门的**
-     * 记录，颜色和徽章都和对话内容不一样。
-     *
-     * ⚠️ 拿走即清（take + clear）：不然下回进对话屏会再追加一次同样的。 */
-    {
-        const char *ev = app_act_event_take();
-
-        if (ev) {
-            push_msg(MSG_ACTION, ev, false);
-
-            /* ★★ 同时**落盘**（2026-12-04）。
-             *
-             *   这一条原来只在内存里：关机/重启之后它消失，而聊天记录里
-             *   还留着模型那句"请你在屏幕下方选择允许"。于是模型重开一看，
-             *   上下文里只有"我让它去执行"、没有任何结果，只能接着说
-             *   "确认屏还在等你按" —— 而那个屏早就不存在了，用户对着
-             *   一片正常的界面被要求按 A/B，这就是他报的那个现象。
-             *
-             *   前缀用中性的 `[act]`：它是**给模型看的机器记录**，
-             *   不占 i18n 表，两种界面语言下都读得懂。 */
-            {
-                char line[ACT_RESULT_MAX + 32];
-
-                snprintf(line, sizeof line, "[act] %s", ev);
-                chatlog_append(false, line, g_msgs[g_count - 1].ts);
-            }
-            app_act_event_clear();
-        }
-    }
+     *   这是"各个任务在干什么"最直白的那一层 —— 列表里有一条专门的记录，
+     *   颜色和徽章都和对话内容不一样（同时落一份 [act] 到历史，见 push_act_event）。 */
+    push_act_event();
 
     /* 状态行要同时交代"用哪家"和"凭据状态"。离线演示时把它明说出来 ——
      * 这是唯一能解释"为什么没 Key 也能发"的地方。
@@ -3614,7 +4272,6 @@ static void render_top(void)
 
     const float x = (float)W_TOP_MARGIN;
     const float w = (float)W_TOP_USABLE;
-    float y = (float)W_TOP_CONTENT_Y;
     char right[40];
     const ProviderDef *p = chat_provider();
 
@@ -3623,7 +4280,7 @@ static void render_top(void)
     snprintf(right, sizeof right, "%s", chat_offline() ? S(S0155) : p->name);
     w_top_header(g_translate ? S(S0893) : S(S0156), right);
 
-    float bottom = (float)W_TOP_CONTENT_B - (float)text_line_h();
+    float bottom = (float)W_TOP_CONTENT_B;
 
     /* ★ 2026-12-04：像素滚动（见 g_top_px 的注释）。
      *
@@ -3633,25 +4290,54 @@ static void render_top(void)
      *
      *   超出阅读区的上下两端交给裁剪框（下面 r_clip_push）——
      *   上的部分原来会画进标题条（真机上字压住 "AI Agent" 那一行）。 */
-    y = (float)W_TOP_CONTENT_Y + g_top_px;
+
+    /* ★ 2026-12-20：本帧「运行」按钮状态从零算（画到在阅读区里的
+     *   HTML 代码框头行时才置真；滚出视野就自然没了）。 */
+    g_run_shown = false;
+    g_run_label[0] = '\0';
+    g_run_path[0] = '\0';
 
     r_clip_push(&(Rect){ 0.0f, (float)W_TOP_CONTENT_Y, (float)R_TOP_W,
                          (float)(W_TOP_CONTENT_B - W_TOP_CONTENT_Y), 0 });
-    for (int i = 0; i < g_count; ++i) {
-        float h = (float)(msg_lines(i) * text_line_h());
+    /* ★★ 2026-12-18：每条消息的 y **由累计高度直接算出来**，不再把
+     *   上一条绘制后的 y 传给下一条。
+     *
+     *   原来写成 `msg_layout(i, x, y, ..., true, &y)` —— 用"画出来的
+     *   落点"当"下一条的起点"。只要绘制高度和 msg_lines() 数的行数
+     *   差一行（徽章拼行时代就会差），错位就会往后**逐条累积**，
+     *   表现就是滚动后两条消息的字压在一起（真机顶上那两行叠印）。
+     *   行数只有一份来源（msg_lines），绘制落点也从它推 —— 就算某条
+     *   画得比数得多一行，也只会朝**自己下方**溢出一行，不会拖垮
+     *   下一条的位置。 */
+    {
+        float off = 0.0f;
+        float top = (float)W_TOP_CONTENT_Y;
 
-        /* 整条都在阅读区上方：跳过不画（也就不必逐行裁）。
-         * 这一支必须用"底边是否已经越过顶线"判，不能用 y < 顶线 ——
-         * 一条长消息的头在屏幕上、身子在屏幕上方时，y 本来就是负的。 */
-        if (y + h <= (float)W_TOP_CONTENT_Y) {
-            y += h;
-            continue;
+        for (int i = 0; i < g_count; ++i) {
+            float h  = (float)(msg_lines(i) * text_line_h());
+            float yi = top + g_top_px + off;
+
+            off += h;
+
+            /* 整条都在阅读区上方：跳过不画（也就不必逐行裁）。
+             * 这一支必须用"底边是否已经越过顶线"判，不能用 y < 顶线 ——
+             * 一条长消息的头在屏幕上、身子在屏幕上方时，y 本来就是负的。 */
+            if (yi + h <= top)
+                continue;
+            if (yi > bottom)
+                break;
+            msg_layout(i, x, yi, w, true, NULL);
         }
-        if (y > bottom)
-            break;
-        msg_layout(i, x, y, w, true, &y);
     }
     r_clip_pop();
+
+    /* ★★ 2026-12-27 第二轮：思考的两个浮层都画在内容之上、**不进消息排版** ——
+     *   所以思考怎么流都不会改变行数、不会触发滚动。
+     *   （顺序：阅读浮层优先；小窗只在流式思考且没点开浮层时画。） */
+    if (g_think_open >= 0)
+        think_view_render();
+    else if (g_live_thinking && g_live_slot >= 0)
+        think_win_render();
 
     /* ★ 2026-12-04：删掉「…（上翻看更早）」这条浮层提示。
      *   它压在内容区底部、跟着每一帧重画，读长回复时像一块擦不掉的水印；
@@ -3672,7 +4358,9 @@ static void render_top(void)
         const char *f2 = ctx_ring_visible() ? S(S0907) : "";
 
         if (g_live_slot >= 0) {
-            snprintf(foot2, sizeof foot2, "[B] %s", S(S0288));
+            /* 思考阅读浮层开着时 B 先收浮层（见 chat_live_tick），提示要跟着改 */
+            snprintf(foot2, sizeof foot2, "[B] %s",
+                     g_think_open >= 0 ? "收起思考" : S(S0288));
             f2 = foot2;
         }
         w_top_footer(app_status(), f2);
@@ -3746,6 +4434,42 @@ static void chat_rail_draw(void)
     }
 }
 
+/* ★★ 2026-12-18：切滑轨格后的统一善后（prev 是切之前的格）。
+ *
+ *   以前每个切格点各写各的：十字键那两处只刷「项目」格，L/R 和点滑轨
+ *   又刷"任何面板格"。于是用十字键切进「文件」时列表还是旧的 ——
+ *   AI 刚用 file.write 写出来的文件根本列不出来，得再按 Y 手动刷。
+ *   现在全部走这一个函数：
+ *     · 进任何面板格：dockui_init()（重读任务表 + 重扫 out/ 文件列表）；
+ *     · 进「浏览」格（g_tab==4）：dockui_browse_latest() —— 自动打开
+ *       AI 最新的 HTML。用户要的正是"做出 HTML 后点『浏览』直接能看"。
+ *   重画由调用方负责（主循环每帧渲染；请求中的心跳路径另调 live_flush）。 */
+/* ★★ 2026-12-27：进「键盘」格 = **直接展开自绘输入法**。
+ *
+ *   旧的那一页键盘面板（拼音 / 英文键盘 / 清空 / 送到对话 四个按钮）删掉了：
+ *   它和现在的输入法是同一件事，只是多绕一页。用户原话：
+ *   「为什么既有这个页面，又有这个页面？两个同样的入口」。
+ *   现在滑轨上的「键盘」格和 Y 键只有一个落点：这套输入法本身。 */
+static void chat_ime_enter(void)
+{
+    dockui_ime_bind(g_input, CHAT_TEXT);
+    dockui_ime_open_mode(DOCKUI_IME_MODE_ZH);
+    dockui_ime_allow_send(true);        /* 必须在 open 之后（open 会复位它） */
+    app_status_set("中文输入法：打字母出候选，Y 发送");
+    app_note("chat: ime open");
+}
+
+static void chat_tab_after(int prev)
+{
+    if (g_tab == prev || g_tab <= 0)
+        return;
+    dockui_init();
+    if (g_tab == 4)
+        dockui_browse_latest();
+    else if (g_tab == 1)
+        chat_ime_enter();
+}
+
 /* 语音开关的绘制。**只在键盘格调用**（见 render_bottom 的 g_tab == 1）。
  *
  * 位置沿用页眉右侧那块（CHAT_BTN_MIC 就是按这个位置算的）——
@@ -3779,6 +4503,21 @@ static void chat_voice_button_draw(void)
     if (app_touch_on(&CHAT_BTN_MIC))
         mic_flags |= W_BTN_PRESSED;
     w_button(&CHAT_BTN_MIC, mic_lbl, mic_flags);
+}
+
+/* 页眉右侧的「思考 ▼/▶」：上屏有思考内容时才画（没有就不画 ——
+ * 画一个点了没反应的键比不画更坏）。
+ * ★ 2026-12-27：它现在是**唯一**的思考展开入口（点它 = 开/关完整思考浮层）。 */
+static void chat_think_button_draw(void)
+{
+    char lbl[24];
+
+    if (!any_think())
+        return;
+    snprintf(lbl, sizeof lbl, S(S0162), g_think_open >= 0 ? " ▼" : " ▶");
+    w_button(&CHAT_BTN_THINK, lbl,
+             (g_think_open >= 0 ? W_BTN_PRIMARY : W_BTN_NORMAL) |
+             (app_touch_on(&CHAT_BTN_THINK) ? W_BTN_PRESSED : 0));
 }
 
 /* 换下一条常用短语，填进输入框。
@@ -3994,7 +4733,8 @@ static void ask_to_keyboard(void)
 {
     g_ask_opts[0] = '\0';
     g_ask_q[0]    = '\0';
-    g_tab         = 1;              /* 面板 0 = 键盘 */
+    g_tab         = 1;              /* 面板 0 = 键盘（旧键盘页已删：直接展开输入法） */
+    chat_ime_enter();
     app_status_set(S(S0161));
 }
 
@@ -4078,6 +4818,70 @@ static int  g_more_sel;
  * 第二下才真清。不做成独立确认弹窗 —— 那样"清空"要多按两个键，
  * 而这里真正需要防的只是手滑。 */
 static int  g_more_arm;
+
+/* ★★ 2026-12-20：HTML 代码框的「运行」按钮（下屏那颗可点的）。
+ *
+ *   上屏代码框头行画了「▶ 运行」徽标；那颗只有滚到它在阅读区里才出现。
+ *   3DS 上屏不能触摸 —— 真正能"点"的那一颗画在下屏页眉右侧，只在
+ *   g_run_shown 为真（上屏那颗完整可见）时出现，点了下屏直接切到
+ *   「浏览」格打开这份 HTML。滑过/滚走 → 上下两颗一起消失。
+ *
+ *   放在紧挨着 g_more_open 之后：chat_run_click 要判 g_more_open，
+ *   而 render_bottom（下一个使用者）也在它后面。 */
+static Rect chat_run_btn_rect(void)
+{
+    int   tw = text_width(run_btn_text());
+    float rw = (float)tw + 14.0f;
+    /* 键盘格的页眉右侧是麦克风按钮（x=240..310）：运行按钮挪到它左边，
+     * 否则两颗压在同一块地皮上 —— 一颗看得见点不到。 */
+    float right = (g_tab == 1)
+                  ? (CHAT_BTN_MIC.x - 4.0f)
+                  : (float)(R_BOT_W - W_BOT_MARGIN);
+
+    return (Rect){ right - rw, 3.0f, rw, 19.0f, 0 };
+}
+
+static void chat_run_btn_draw(void)
+{
+    Rect r;
+
+    if (!g_run_shown || !g_run_path[0])
+        return;
+    r = chat_run_btn_rect();
+    w_button(&r, run_btn_text(),
+             W_BTN_PRIMARY | (app_touch_on(&r) ? W_BTN_PRESSED : 0));
+}
+
+/* 点了「运行」：下屏切到「浏览」格，打开这张 HTML 卡片对应的文件。 */
+static bool chat_run_click(void)
+{
+    Rect r;
+    int  tx, ty;
+
+    if (!g_run_shown || !g_run_path[0])
+        return false;
+    /* 模态面板（菜单/提问/拼音键盘/环弹窗）盖着下屏时，那颗按钮没画出来 */
+    if (g_more_open || g_ask_q[0] || g_ask_opts[0] || dockui_ime_active() ||
+        g_ctx_open)
+        return false;
+    if (!app_touch_down(&tx, &ty))
+        return false;
+    r = chat_run_btn_rect();
+    if (!w_hit(&r, tx, ty))
+        return false;
+
+    {
+        char path[200], label[80];
+
+        snprintf(path, sizeof path, "%s", g_run_path);
+        snprintf(label, sizeof label, "%s", g_run_label);
+        g_tab = 4;                  /* 滑轨第 4 格 = 「浏览」 */
+        dockui_init();
+        dockui_browse_open(path, label);
+        app_note("chat: run -> %s", label);
+    }
+    return true;
+}
 
 #define MORE_N 4
 
@@ -4272,7 +5076,9 @@ static void render_bottom(void)
      *   输入框视图去 —— 而输入框视图已经不再承担第 0 格的内容了。 */
     if (g_tab == 0) {
         w_bot_header(S(S0948));      /* 「选项」 */
+        chat_think_button_draw();    /* 有思考内容时：页眉右侧「思考 ▶/▼」 */
         dockui_render_opt();
+        chat_run_btn_draw();         /* 上屏 HTML 代码框可见时才画（见 chat_run_click） */
         chat_rail_draw();            /* 滑轨本身最后画，压在最上面 */
         return;
     }
@@ -4302,6 +5108,7 @@ static void render_bottom(void)
          *   static 里，跨文件导出要连带把 g_rec / g_asr_armed 一起暴露出去。 */
         if (g_tab == 1)
             chat_voice_button_draw();
+        chat_run_btn_draw();
         chat_rail_draw();
         chat_footer_hint();
         return;
@@ -4460,8 +5267,191 @@ static void chat_stick_scroll(void)
      *   （三五行的整块），读起来就像翻页 —— 用户的原话。
      *   现在只动 g_top_px：上推看更早（内容整体下移），下推看更新。
      *   边界交给 scroll_clamp（顶端 0、末尾贴底）。 */
-    /* dy < 0（上推）= 往回看更早的 → 内容下移 = g_top_px 变大 */
-    scroll_by_lines(dy < 0 ? +1 : -1);
+    /* ★ 2026-12-27：思考阅读浮层开着时，摇杆滚的是浮层（阅读页），不是对话。 */
+    if (g_think_open >= 0)
+        think_view_scroll(dy < 0 ? -1 : +1);
+    else
+        /* dy < 0（上推）= 往回看更早的 → 内容下移 = g_top_px 变大 */
+        scroll_by_lines(dy < 0 ? +1 : -1);
+}
+
+/* 等首字节期间的"还活着"心跳：把占位气泡写成「正在思考… Ns」。
+ *
+ * ★★ 2026-12-18：用户的原话是「确认之后回到主页面时，那个地方卡顿了好久」。
+ *
+ *   do_real_send 是**阻塞**的：首字节到之前 on_delta 一次都不会被调，
+ *   也就是 live_flush 一次都不会跑，屏上只有那一帧走之前画的东西。
+ *   真机日志对得上：从点「允许」到报错，中间 chat_enter 之后整整 4.6 秒
+ *   一个帧都没走（400 失败 + 一次没必要的非流式重发，见 do_real_send）。
+ *   屏上停的是什么？一个空的 AI 气泡 —— 占位文案被 do_real_send 清掉了。
+ *
+ *   这里借 tick（curl 进度回调，没数据也约每秒喊一次）把秒数走一格：
+ *   数字在动，用户就不用猜"是它在想还是死了"。只在**一个字都还没到**时画
+ *   （正文/思考一进来就交还给 on_delta 的节流刷新，不再由这里抢帧）。 */
+static void live_wait_beat(void)
+{
+    static int wait_seq = -1;      /* 已经起算的那一轮（g_send_seq） */
+    static u64 t0;
+    static int shown = -1;         /* 屏上现在显示的秒数 */
+    u64  now;
+    int  secs;
+    char tmp[64];
+
+    if (g_live_slot < 0 || g_live_slot >= g_count)
+        return;
+    if (g_live_len > 0 || g_msgs[g_live_slot].think_len > 0)
+        return;                     /* 已经有字进来了：不归它管 */
+    if (!g_msgs[g_live_slot].text[0])
+        return;                     /* 连占位文案都没有（不该发生）：不硬写 */
+
+    now  = osGetTime();
+    if (wait_seq != g_send_seq) {
+        wait_seq = g_send_seq;
+        t0       = now;
+        shown    = -1;
+    }
+    secs = (int)((now - t0) / 1000);
+    if (secs == shown)
+        return;
+    shown = secs;
+
+    snprintf(tmp, sizeof tmp, "%s %ds", S(S0120), secs);
+    snprintf(g_msgs[g_live_slot].text, CHAT_AITXT, "%s", tmp);
+    text_changed(g_live_slot);
+    reanchor();                     /* 行高万一变了，视口仍贴着最新 */
+    live_flush();                   /* 两屏重画 + 提交 */
+}
+
+/* 请求进行中（"它在思考"）的下屏操作。
+ *
+ * ★★ 2026-12-18 用户原话：「它在思考的时候，我按十字键怎么没反应，
+ *    无法操控下屏内容」。
+ *
+ *    原因很直接：整个请求期间主循环停在 do_real_send 里，chat_handle
+ *    一次都不跑，能从外面进来的只有这个心跳。而它原先只读两样东西 ——
+ *    B（叫停）和摇杆（上屏滚动）—— 十字键根本没被读过。
+ *
+ *    这里把主循环里"十字键管下屏"的那套**原样**接上（语义必须一致，
+ *    否则同一个键在两种时候干两件事）：
+ *      ←/→   切滑轨那五格（选项/键盘/项目/文件/浏览）
+ *      ↑/↓   当前格的行光标；拼音键盘开着时归它翻候选
+ *    改了就得重画 —— 主循环这时候不跑，没人替我们画。
+ *
+ *    在**选项格**（g_tab==0）还多接一下 A 与触摸：这一格里 A / 点一行
+ *    全是本地动作（换档、复制代码、回到底部），没有一个会发请求，
+ *    接进来没有风险；不接的话「回到底部」这颗新按钮在等待期间按了没反应，
+ *    而人最想按它的时刻恰恰就是"等得发慌"的时候。
+ *    面板格（键盘/项目/文件/浏览）的 A/Y 仍然是**不碰**的 ——
+ *    那里按 A 可能等于"发送 / 安装 / 删任务"，请求还在飞时不能开这个口。
+ *
+ *    只认十字键 + 选项格的 A/触摸：B 的"叫停"在 chat_live_tick 里
+ *    单独处理；X/Y/L/R 在请求期间各有各的语义（重发？切格？），不碰。 */
+static void live_pad_keys(u32 down)
+{
+    static const u32 PAD = KEY_DLEFT | KEY_DRIGHT | KEY_DUP | KEY_DDOWN;
+    bool changed = false;
+
+    if (g_ctx_open)
+        return;                     /* 用量弹窗是模态的，和主循环里一样吞键 */
+
+    /* ★ 2026-12-20：请求进行中也能点下屏「运行」（上屏代码框还看得见它） */
+    if (chat_run_click()) {
+        live_flush();
+        return;
+    }
+
+    /* 输入法开着：先归它（候选翻页/选择）。★ 2026-12-27：请求进行中也可能
+     * 开着（十字键能切进「键盘」格），触摸/按键都得转交给它，否则下屏是死的。 */
+    if (dockui_ime_active()) {
+        int tx, ty;
+        bool ch = false;
+
+        if (app_touch_down(&tx, &ty)) {
+            dockui_ime_touch(tx, ty);
+            ch = true;
+        } else if (down & PAD) {
+            dockui_ime_keys(down);
+            ch = true;
+        }
+        /* 请求还没结束：键盘上的「发送」登记取走丢掉，等这轮完了再正常发 */
+        if (dockui_take_send())
+            ch = true;
+        if (!dockui_ime_active() && g_tab == 1) {
+            g_tab = 0;              /* 键盘收起 → 回「选项」格 */
+            ch = true;
+        }
+        if (ch)
+            live_flush();
+        return;                     /* 这里不重画：IME 那边自己有刷新 */
+    }
+
+    /* ★ 2026-12-27：思考阅读浮层开着 → ↑↓ 滚浮层、点页眉「思考」收浮层 */
+    if (g_think_open >= 0) {
+        int tx, ty;
+
+        if (down & (KEY_DUP | KEY_DDOWN)) {
+            think_view_scroll((down & KEY_DDOWN) ? +1 : -1);
+            live_flush();
+            return;
+        }
+        if (app_touch_down(&tx, &ty) && any_think() &&
+            w_hit(&CHAT_BTN_THINK, tx, ty)) {
+            think_toggle_latest();
+            live_flush();
+            return;
+        }
+    }
+
+    /* 项目格挑模型那个模态（dockui_wants_lr）：←/→ 是"换一家的下一把"，
+     * 不能抢去切格 —— 与主循环里那条规则同款（见 chat_handle 的说明）。 */
+    if (g_tab > 0 && (down & (KEY_DLEFT | KEY_DRIGHT)) && dockui_wants_lr()) {
+        dockui_keys(g_tab - 1, down);
+        live_flush();
+        return;
+    }
+
+    if (down & KEY_DLEFT) {
+        int prev = g_tab;
+
+        g_tab = (g_tab + CHAT_RAIL_N - 1) % CHAT_RAIL_N;
+        chat_tab_after(prev);
+        app_note("chat: dpad(L) -> %d (live)", g_tab);
+        changed = true;
+    } else if (down & KEY_DRIGHT) {
+        int prev = g_tab;
+
+        g_tab = (g_tab + 1) % CHAT_RAIL_N;
+        chat_tab_after(prev);
+        app_note("chat: dpad(R) -> %d (live)", g_tab);
+        changed = true;
+    } else if (down & (KEY_DUP | KEY_DDOWN)) {
+        if (g_tab == 0)
+            dockui_keys_opt(down);
+        else
+            dockui_keys(g_tab - 1, down);
+        changed = true;
+    }
+
+    if (g_tab == 0) {
+        if (down & KEY_A) {
+            dockui_keys_opt(down);
+            changed = true;
+        }
+        {
+            int tx, ty;
+            if (app_touch_down(&tx, &ty)) {
+                if (any_think() && w_hit(&CHAT_BTN_THINK, tx, ty)) {
+                    think_toggle_latest();
+                    changed = true;
+                } else if (dockui_touch_opt(tx, ty)) {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if (changed)
+        live_flush();
 }
 
 /* ★★ 请求进行中的心跳（2026-12-04）。
@@ -4473,20 +5463,24 @@ static void chat_stick_scroll(void)
  *   阻塞几十秒，hidKeysDown/hidKeysUp 一次都不跑。等首字节那几十秒里
  *   连 live_flush 都不会被调（它只在收到增量时跑），屏幕完全是死的。
  *
- *   传输层的心跳（HxReq.on_tick → curl progress）是这条链上唯一
+ *   传输层的心跳（HxReq.on_tick）是这条链上唯一
  *   "没数据也周期执行"的位置，所以读键 + 重画都放这儿。
+ *   ★ 2026-12-18：驱动它的方式换成 httpx 的 20ms multi 轮询
+ *     （原来挂 curl 进度回调，没数据时最慢一秒一次 —— 按键按一下
+ *     只有 ~100ms，多半正好落在两次采样之间被漏掉）。
  *
  *   三条约束，都是踩过坑才写下来的：
- *     ① 只做轻活：它跑在 curl 的读取循环里，做重活直接拖慢传输；
- *     ② 节奏不稳定（每秒几次，取决于网络），所以滚动量按**时间**折算，
+ *     ① 只做轻活：它跑在传输的轮询里，做重活直接拖慢传输；
+ *     ② 节奏不稳定（每秒几次到几十次），所以滚动量按**时间**折算，
  *        不能像主循环那样"一帧一行"，否则网速一变手感差好几倍；
- *     ③ 返回 false 才是叫停（curl 会中止），true 表示继续收。
+ *     ③ 返回 false 才是叫停（传输会中止），true 表示继续收。
  */
 static bool chat_live_tick(void *user)
 {
     static u64 last_ms;
     u64 now;
     int dy, lines;
+    u32 kd;
 
     (void)user;
 
@@ -4494,6 +5488,7 @@ static bool chat_live_tick(void *user)
         return false;
 
     hidScanInput();
+    kd = hidKeysDown();
 
     /* ⚠️ 摇杆必须**在这里自己采一次**。
      *   app_circle_y() 只是 main.c 帧循环里 app_circle_frame() 留下的缓存，
@@ -4509,11 +5504,28 @@ static bool chat_live_tick(void *user)
 
     /* 等首字节那几十秒里没有增量，live_flush 不会被调 ——
      * 想中途放弃（B）就只能在这儿认。 */
-    if (hidKeysDown() & KEY_B) {
+    if (kd & KEY_B) {
+        /* ★ 2026-12-27：思考阅读浮层开着 → B 先收浮层，不算取消请求。
+         *   不收的话，用户看完思考想关掉、一按 B 把整轮生成掐了。 */
+        if (g_think_open >= 0) {
+            think_view_close();
+            app_status_set(S(S0142));
+            live_flush();
+            return true;
+        }
         g_live_cancel = true;
         app_note("live: cancel requested by tick");
         return false;
     }
+
+    /* ★ 2026-12-18：十字键管下屏（切格 / 选行），和主循环里同一套分工。
+     *   在此之前它在这段时间里完全没被读过 —— 用户的原话就是
+     *   "思考的时候按十字键没反应，无法操控下屏内容"。 */
+    live_pad_keys(kd);
+
+    /* ★ 2026-12-18：没推摇杆也别直接走 —— 等首字节的这段时间里，
+     * 秒表要动（见 live_wait_beat）。 */
+    live_wait_beat();
 
     dy = -app_circle_y();
     if (dy <= STICK_DEAD && dy >= -STICK_DEAD) {
@@ -4529,7 +5541,12 @@ static bool chat_live_tick(void *user)
         lines = 6;                   /* 卡了一下之后别一口气窜出去 */
     last_ms = now;
 
-    scroll_by_lines(dy < 0 ? lines : -lines);
+    if (g_think_open >= 0) {
+        for (int k = 0; k < lines; ++k)
+            think_view_scroll(dy < 0 ? -1 : +1);
+    } else {
+        scroll_by_lines(dy < 0 ? lines : -lines);
+    }
     live_flush();
     return true;
 }
@@ -4543,6 +5560,10 @@ static void chat_handle(u32 down, u32 held)
      *   用户会去按 A/B，而结果晚一帧落地的话，那些按键会被当成
      *   "对着空输入框发送"。先在原地把结果并进输入框，再处理按键。 */
     asr_poll();
+
+    /* ★ 2026-12-20：下屏页眉的「运行」按钮（上屏有 HTML 代码框且滚到可见时才有） */
+    if (chat_run_click())
+        return;
 
     /* ★ AI 在等回答：这一屏只认提问页，别的键一律不理。
      * 不接管的话，用户按 A 会"切到某一格"、按 B 会直接退屏 ——
@@ -4634,6 +5655,12 @@ static void chat_handle(u32 down, u32 held)
      *
      *   放在函数最前面：不能有任何一个分支抢在它之前（以前就抢了）。 */
     if (down & KEY_B) {
+        /* ★ 2026-12-27：思考阅读浮层开着 → B 先收浮层（不退出这一屏） */
+        if (g_think_open >= 0) {
+            think_view_close();
+            app_status_set(S(S0142));
+            return;
+        }
         if (dockui_ime_active()) {
             if (ime_input()[0]) {
                 ime_reset();            /* 敲错了：先清，不退 */
@@ -4714,9 +5741,10 @@ static void chat_handle(u32 down, u32 held)
                 Rect r = chat_rail_rect(i);
                 if (w_hit(&r, tx, ty)) {
                     if (i != g_tab) {
+                        int prev = g_tab;
+
                         g_tab = i;
-                        if (i > 0)
-                            dockui_init();      /* 切进来时刷新项目/文件 */
+                        chat_tab_after(prev);   /* 刷新任务/文件；切到「浏览」自动开最新 HTML */
                         app_note("chat: rail -> %d", i);
                     }
                     return;
@@ -4849,7 +5877,84 @@ static void chat_handle(u32 down, u32 held)
          * 回复盖过去，用户还没看清 AI 说了什么就被要求做决定。 */
         if (g_action_ready) {
             g_action_ready = false;
-            app_push(SCREEN_CONFIRM);
+            actions_set_level(app_cfg()->security.current_level);
+            /* ★★ 2026-12-20 用户要求：「我现在已经开 L5 级了，为什么还会有
+             *   任务来确认？L5 级应该是完全不需要确认的呀」——
+             *   L5 下直接执行（confirm_auto_run 走的是同一个 do_run：白名单、
+             *   参数校验、审计、结果回灌一件不少，只是不停下来等按键）；
+             *   其余等级照旧推确认屏。未知/白名单外的动作 confirm_auto_run
+             *   返回 false，仍会推确认屏让用户看见。 */
+            if (app_cfg()->security.current_level >= 5 &&
+                confirm_auto_run()) {
+                push_act_event();   /* 已执行的结果照样进对话流 */
+                auto_continue();    /* 直接续跑下一轮（不等 pop 回屏） */
+            } else {
+                app_push(SCREEN_CONFIRM);
+            }
+        }
+        return;
+    }
+
+    /* ★★ 2026-10-27：在「键盘」格里，IME 的上屏目标必须是**对话输入框**。
+     *
+     *   键盘格的「拼音」按钮只是把 g_ime 置真、**不重新绑定** ——
+     *   所以绑定取决于最后一次 ime_bind。而本屏在 IME 关闭时会 bind(NULL,0)，
+     *   于是：点「拼音」→ 打出来的字进了**工作台的 g_text**，
+     *   对话输入框仍然是空的（按发送会说 Empty input）。
+     *   实测就是这么翻车的：脚本填好了句子，发出去却是空输入。
+     *
+     *   修法：只要停在键盘格，每帧把绑定指回 g_input。每帧一次是想让
+     *   "从别的屏切回来"也自动纠正，不必在每条路径上都记得补一句。 */
+    if (g_tab == 1)
+        dockui_ime_bind(g_input, CHAT_TEXT);
+
+    /* 拼音键盘展开时，一切按键归它 */
+    if (dockui_ime_active()) {
+        int tx, ty;
+        if (app_touch_down(&tx, &ty))
+            dockui_ime_touch(tx, ty);
+        else
+            dockui_ime_keys(down);
+
+        /* ★ 2026-12-26：底栏「输入法」切到系统输入法 → 收起自绘键盘，弹系统 swkbd。
+         *   系统键盘自己接管下屏（模拟器里是 Qt 窗口），我们的内容框管不了它，
+         *   所以这里只能让位；返回值仍写进 g_input（open_keyboard 自己处理）。 */
+        if (dockui_ime_take_sysreq()) {
+            dockui_ime_close();
+            dockui_ime_bind(NULL, 0);
+            if (g_tab == 1) g_tab = 0;  /* 键盘收起 → 回「选项」格 */
+            open_keyboard();
+            return;
+        }
+
+        /* ★★ 2026-11-18 用户反馈：「打完了发不上去，我只有退到主页面后才能发送」。
+         *   键盘里按 Y（或点动作行最后一格「发送」）现在直接发，
+         *   不必再"收起键盘 → 回聊天格 → 找发送键"绕一圈。
+         *
+         *   发送登记仍然走 dockui_take_send() —— 和键盘格那个「送到对话」
+         *   是同一个开关，"发送只有一条路"这条约束没有破。
+         *   发之前先收起键盘：发出去的那条气泡在上屏，键盘盖着下屏，
+         *   收起来才能立刻看到"确实发出去了"（这正是用户说的"看不到"）。 */
+        if (dockui_take_send()) {
+            dockui_ime_close();
+            dockui_ime_bind(NULL, 0);
+            if (g_tab == 1) g_tab = 0;  /* 键盘收起 → 回「选项」格 */
+            do_send();
+            return;
+        }
+
+        /* ★ 这一帧把它关掉了 → 立刻解绑。
+         *   不解绑的话，若本屏随后被 leave（用户按 B 一路退出去），
+         *   g_ime_dst 仍指着这个屏的静态 g_input。虽然它也是静态的、
+         *   地址不会失效，但一旦别处也用 ime 就会写错地方。
+         *   绑定只该在"用它的这一屏"期间存在。 */
+        if (!dockui_ime_active()) {
+            dockui_ime_bind(NULL, 0);
+            if (g_tab == 1) g_tab = 0;  /* 键盘收起 → 回「选项」格（旧键盘页已删） */
+            /* 上屏内容变了，让本帧重绘输入框。app_status_set 已经
+             * 提示过，这里只补一条落盘记录便于真机排查。 */
+            app_note("chat: ime closed, input=%d bytes",
+                     (int)strlen(g_input));
         }
         return;
     }
@@ -4859,6 +5964,11 @@ static void chat_handle(u32 down, u32 held)
     if (g_tab == 0) {
         int tx, ty;
         if (app_touch_down(&tx, &ty)) {
+            /* ★ 2026-12-27：页眉右侧「思考」钮（整屏唯一展开完整思考的入口） */
+            if (any_think() && w_hit(&CHAT_BTN_THINK, tx, ty)) {
+                think_toggle_latest();
+                return;
+            }
             dockui_touch_opt(tx, ty);
             return;
         }
@@ -4889,57 +5999,6 @@ static void chat_handle(u32 down, u32 held)
             dockui_keys_opt(down);
             return;
         }
-    }
-
-    /* ★★ 2026-10-27：在「键盘」格里，IME 的上屏目标必须是**对话输入框**。
-     *
-     *   键盘格的「拼音」按钮只是把 g_ime 置真、**不重新绑定** ——
-     *   所以绑定取决于最后一次 ime_bind。而本屏在 IME 关闭时会 bind(NULL,0)，
-     *   于是：点「拼音」→ 打出来的字进了**工作台的 g_text**，
-     *   对话输入框仍然是空的（按发送会说 Empty input）。
-     *   实测就是这么翻车的：脚本填好了句子，发出去却是空输入。
-     *
-     *   修法：只要停在键盘格，每帧把绑定指回 g_input。每帧一次是想让
-     *   "从别的屏切回来"也自动纠正，不必在每条路径上都记得补一句。 */
-    if (g_tab == 1)
-        dockui_ime_bind(g_input, CHAT_TEXT);
-
-    /* 拼音键盘展开时，一切按键归它 */
-    if (dockui_ime_active()) {
-        int tx, ty;
-        if (app_touch_down(&tx, &ty))
-            dockui_ime_touch(tx, ty);
-        else
-            dockui_ime_keys(down);
-
-        /* ★★ 2026-11-18 用户反馈：「打完了发不上去，我只有退到主页面后才能发送」。
-         *   键盘里按 Y（或点动作行最后一格「发送」）现在直接发，
-         *   不必再"收起键盘 → 回聊天格 → 找发送键"绕一圈。
-         *
-         *   发送登记仍然走 dockui_take_send() —— 和键盘格那个「送到对话」
-         *   是同一个开关，"发送只有一条路"这条约束没有破。
-         *   发之前先收起键盘：发出去的那条气泡在上屏，键盘盖着下屏，
-         *   收起来才能立刻看到"确实发出去了"（这正是用户说的"看不到"）。 */
-        if (dockui_take_send()) {
-            dockui_ime_close();
-            dockui_ime_bind(NULL, 0);
-            do_send();
-            return;
-        }
-
-        /* ★ 这一帧把它关掉了 → 立刻解绑。
-         *   不解绑的话，若本屏随后被 leave（用户按 B 一路退出去），
-         *   g_ime_dst 仍指着这个屏的静态 g_input。虽然它也是静态的、
-         *   地址不会失效，但一旦别处也用 ime 就会写错地方。
-         *   绑定只该在"用它的这一屏"期间存在。 */
-        if (!dockui_ime_active()) {
-            dockui_ime_bind(NULL, 0);
-            /* 上屏内容变了，让本帧重绘输入框。app_status_set 已经
-             * 提示过，这里只补一条落盘记录便于真机排查。 */
-            app_note("chat: ime closed, input=%d bytes",
-                     (int)strlen(g_input));
-        }
-        return;
     }
 
     /* 面板格：交给组件；B 回聊天格 */
@@ -5131,25 +6190,24 @@ static void chat_handle(u32 down, u32 held)
      *
      *   注意用 g_tab 的**环形**移动：滑轨是 5 格，从第 0 格按 L 要绕到第 4 格。 */
     if (down & KEY_L) {
+        int prev = g_tab;
+
         g_tab = (g_tab + CHAT_RAIL_N - 1) % CHAT_RAIL_N;
-        if (g_tab > 0)
-            dockui_init();
+        chat_tab_after(prev);
         app_note("chat: rail(L) -> %d", g_tab);
         return;
     }
     if (down & KEY_R) {
+        int prev = g_tab;
+
         g_tab = (g_tab + 1) % CHAT_RAIL_N;
-        if (g_tab > 0)
-            dockui_init();
+        chat_tab_after(prev);
         app_note("chat: rail(R) -> %d", g_tab);
         return;
     }
     if (down & KEY_Y) {
-        /* ★ 同键盘按钮：走我们自己的拼音 IME（系统键盘没有中文拼音页） */
-        dockui_ime_bind(g_input, CHAT_TEXT);
-        dockui_ime_open();
-        dockui_ime_allow_send(true);      /* 同上：open 之后才生效 */
-        app_status_set("拼音：选候选上屏，Y 直接发送");
+        /* ★ 同「键盘」格：走我们自己的输入法（系统键盘没有中文拼音页） */
+        chat_ime_enter();
         return;
     }
     if (down & KEY_A) {
@@ -5181,9 +6239,10 @@ static void chat_handle(u32 down, u32 held)
      *      再留一条暗路就等于没分工。
      */
     if (down & KEY_DLEFT) {
+        int prev = g_tab;
+
         g_tab = (g_tab + CHAT_RAIL_N - 1) % CHAT_RAIL_N;
-        if (g_tab == 2)
-            dockui_init();          /* 项目格：重读任务表，和 L 键那条路一致 */
+        chat_tab_after(prev);       /* 与 L 键那条路一致：刷新面板；「浏览」自动开 HTML */
         /* 记一行：验收要能证明"十字键真的切了格"。
          * 只看底屏变了是不够的 —— 在第 0 格里改某一行的值，底屏也会变，
          * 而人还停在第 0 格（2026-10-24 趟 7 就是这样假通过的）。 */
@@ -5191,15 +6250,20 @@ static void chat_handle(u32 down, u32 held)
         return;
     }
     if (down & KEY_DRIGHT) {
+        int prev = g_tab;
+
         g_tab = (g_tab + 1) % CHAT_RAIL_N;
-        if (g_tab == 2)
-            dockui_init();
+        chat_tab_after(prev);
         app_note("chat: dpad(R) -> %d", g_tab);
         return;
     }
     /* 上下交给下屏的当前格。第 0 格与面板格各有各的处理，这里统一转交 ——
      * 好处是"十字键改的是下屏"这件事只有这一处，不会再有人另开一条链。 */
     if (down & (KEY_DUP | KEY_DDOWN)) {
+        if (g_think_open >= 0) {
+            think_view_scroll((down & KEY_DDOWN) ? +1 : -1);   /* 浮层开着：滚浮层 */
+            return;
+        }
         if (g_tab == 0)
             dockui_keys_opt(down);
         else
@@ -5251,6 +6315,7 @@ static void chat_leave(void)
     chat_set_tick(NULL, NULL);         /* 离屏即撤销（见 chat_enter） */
     dockui_bind_text(NULL, 0);
     dockui_opt_set_copy(NULL, NULL);   /* 离屏即撤销：别的屏不该看到这一行 */
+    dockui_opt_set_jump(NULL, NULL);   /* 第 6 行「回到底部」同理（2026-12-18） */
 }
 
 const Screen g_screen_chat = {
