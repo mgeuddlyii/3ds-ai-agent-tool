@@ -148,6 +148,14 @@
 | 🎮 仅 cia | [`AIConsole-0.99.36.cia`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/raw/release-assets-v0.99.36/AIConsole-0.99.36.cia) |
 | 📋 所有版本 | [Releases 列表](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases) |
 
+### 国内网盘下载（连不上 GitHub 选这个）
+
+| 方式 | 链接 | 提取码 |
+|---|---|---|
+| 🟢 蓝奏云（完整包 `AIConsole-0.99.36-pack.zip`，免登录直下） | [点击下载](https://wwbbv.lanzoul.com/igmPR4ky4ffi) | `fgr8` |
+
+> 网盘里是完整包，解压后里面有 `.3dsx`、`.cia` 和安装说明。
+
 ### 包里的东西
 
 | 文件 | 用途 |

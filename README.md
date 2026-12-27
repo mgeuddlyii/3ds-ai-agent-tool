@@ -159,6 +159,14 @@ Thirty seconds of honesty saves you a download.
 | 🎮 cia only | [`AIConsole-0.99.36.cia`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/raw/release-assets-v0.99.36/AIConsole-0.99.36.cia) |
 | 📋 All versions | [Releases](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases) |
 
+### Download via Chinese cloud drive (if GitHub is unreachable)
+
+| Service | Link | Password |
+|---|---|---|
+| 🟢 Lanzou Cloud (`AIConsole-0.99.36-pack.zip`, no login needed) | [Download](https://wwbbv.lanzoul.com/igmPR4ky4ffi) | `fgr8` |
+
+> The zip contains `.3dsx`, `.cia` and install notes.
+
 ### What's inside the package
 
 | File | Purpose |
