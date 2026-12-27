@@ -14,7 +14,7 @@ fully playable with buttons — touch only where it makes sense.
      the URL, so it must be bumped on every release (no CI yet).
      ───────────────────────────────────────────────────────────── -->
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.99.11%20beta-orange" alt="version">
+  <img src="https://img.shields.io/badge/version-0.99.36%20beta-orange" alt="version">
   <img src="https://img.shields.io/badge/platform-New%203DS-red" alt="platform">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="license">
   <img src="https://img.shields.io/badge/language-C-555" alt="language">
@@ -32,12 +32,12 @@ fully playable with buttons — touch only where it makes sense.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.11">
-    <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_Download_v0.99.11-2ea44f?style=for-the-badge" alt="Download">
+  <a href="https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.36">
+    <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_Download_v0.99.36-2ea44f?style=for-the-badge" alt="Download">
   </a>
 </p>
 
-> ### ⚠️ This is a beta (v0.99.11)
+> ### ⚠️ This is a beta (v0.99.36)
 >
 > It works, but it's still being finished: real-hardware edge cases are being
 > chased down, the plugin and stereoscopic 3D backends aren't done.
@@ -129,16 +129,16 @@ Thirty seconds of honesty saves you a download.
 ## 📥 Download
 
 <p align="center">
-  <a href="https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.11">
+  <a href="https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/tag/v0.99.36">
     <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_Download_full_package-2ea44f?style=for-the-badge" alt="Download full package">
   </a>
   &nbsp;
-  <a href="https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.11/AIConsole-0.99.11.3dsx">
+  <a href="https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36.3dsx">
     <img src="https://img.shields.io/badge/just_the_.3dsx-0969da?style=for-the-badge" alt="Just the 3dsx">
   </a>
 </p>
 
-> **Short version:** hit the green button → download `AIConsole-0.99.11-pack.zip`
+> **Short version:** hit the green button → download `AIConsole-0.99.36-pack.zip`
 > → unzip → copy the `.3dsx` into `3ds/` on your SD card → put the card back →
 > launch it from Homebrew Launcher.
 
@@ -146,17 +146,17 @@ Thirty seconds of honesty saves you a download.
 
 | File | Size | Who it's for |
 |---|---|---|
-| 🟢 **`AIConsole-0.99.11-pack.zip`** | 7.0 MB | **Most people.** Contains both binaries + install notes + verification tools |
-| **`AIConsole-0.99.11.3dsx`** | 5.2 MB | You just want the binary and already know homebrew |
-| **`AIConsole-0.99.11.cia`** | 4.3 MB | You want it on the HOME menu (install via FBI; needs signature patches) |
+| 🟢 **`AIConsole-0.99.36-pack.zip`** | 9.5 MB | **Most people.** Contains both binaries + install notes + verification tools |
+| **`AIConsole-0.99.36.3dsx`** | 7.7 MB | You just want the binary and already know homebrew |
+| **`AIConsole-0.99.36.cia`** | 5.5 MB | You want it on the HOME menu (install via FBI; needs signature patches) |
 
 ### Direct links
 
 | | |
 |---|---|
-| 📦 Full package (recommended) | [`AIConsole-0.99.11-pack.zip`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.11/AIConsole-0.99.11-pack.zip) |
-| 🔧 3dsx only | [`AIConsole-0.99.11.3dsx`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.11/AIConsole-0.99.11.3dsx) |
-| 🎮 cia only | [`AIConsole-0.99.11.cia`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.11/AIConsole-0.99.11.cia) |
+| 📦 Full package (recommended) | [`AIConsole-0.99.36-pack.zip`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36-pack.zip) |
+| 🔧 3dsx only | [`AIConsole-0.99.36.3dsx`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36.3dsx) |
+| 🎮 cia only | [`AIConsole-0.99.36.cia`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36.cia) |
 | 📋 All versions | [Releases](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases) |
 
 ### What's inside the package
@@ -340,10 +340,10 @@ python tools/build.py cia
 ### Packaging a release
 
 ```bash
-cp app/AIConsole.3dsx release/AIConsole-0.99.11.3dsx
-cp app/AIConsole.cia  release/AIConsole-0.99.11.cia
+cp app/AIConsole.3dsx release/AIConsole-0.99.36.3dsx
+cp app/AIConsole.cia  release/AIConsole-0.99.36.cia
 python tools/make_pack.py
-# -> dist/AIConsole-0.99.11-pack.zip (re-verified by sha256 on unpack)
+# -> dist/AIConsole-0.99.36-pack.zip (re-verified by sha256 on unpack)
 ```
 
 ### Running the automated tests
@@ -504,7 +504,7 @@ lost saves, account issues — that's on you. Back up your SD card first.
 |---|---|
 | **Design** | acrac |
 | **Implementation** | DeepSeek V4.1-Flash |
-| **Current version** | v0.99.11 (beta) |
+| **Current version** | v0.99.36 (beta) |
 | **Stable release** | Planned for Q1 2027 |
 | **License** | MIT |
 
