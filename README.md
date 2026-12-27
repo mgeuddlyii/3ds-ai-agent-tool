@@ -133,7 +133,7 @@ Thirty seconds of honesty saves you a download.
     <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_Download_full_package-2ea44f?style=for-the-badge" alt="Download full package">
   </a>
   &nbsp;
-  <a href="https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36.3dsx">
+  <a href="https://github.com/mgeuddlyii/3ds-ai-agent-tool/raw/release-assets-v0.99.36/AIConsole-0.99.36.3dsx">
     <img src="https://img.shields.io/badge/just_the_.3dsx-0969da?style=for-the-badge" alt="Just the 3dsx">
   </a>
 </p>
@@ -154,9 +154,9 @@ Thirty seconds of honesty saves you a download.
 
 | | |
 |---|---|
-| 📦 Full package (recommended) | [`AIConsole-0.99.36-pack.zip`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36-pack.zip) |
-| 🔧 3dsx only | [`AIConsole-0.99.36.3dsx`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36.3dsx) |
-| 🎮 cia only | [`AIConsole-0.99.36.cia`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36.cia) |
+| 📦 Full package (recommended) | [`AIConsole-0.99.36-pack.zip`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/raw/release-assets-v0.99.36/AIConsole-0.99.36-pack.zip) |
+| 🔧 3dsx only | [`AIConsole-0.99.36.3dsx`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/raw/release-assets-v0.99.36/AIConsole-0.99.36.3dsx) |
+| 🎮 cia only | [`AIConsole-0.99.36.cia`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/raw/release-assets-v0.99.36/AIConsole-0.99.36.cia) |
 | 📋 All versions | [Releases](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases) |
 
 ### What's inside the package

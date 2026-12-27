@@ -123,7 +123,7 @@
     <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_%E4%B8%8B%E8%BD%BD%E5%AE%8C%E6%95%B4%E5%8C%85_v0.99.36-2ea44f?style=for-the-badge" alt="下载完整包">
   </a>
   &nbsp;
-  <a href="https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36.3dsx">
+  <a href="https://github.com/mgeuddlyii/3ds-ai-agent-tool/raw/release-assets-v0.99.36/AIConsole-0.99.36.3dsx">
     <img src="https://img.shields.io/badge/%E5%8F%AA%E4%B8%8B%E8%BD%BD_.3dsx-0969da?style=for-the-badge" alt="只下载 3dsx">
   </a>
 </p>
@@ -143,9 +143,9 @@
 
 | | |
 |---|---|
-| 📦 完整包（推荐） | [`AIConsole-0.99.36-pack.zip`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36-pack.zip) |
-| 🔧 仅 3dsx | [`AIConsole-0.99.36.3dsx`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36.3dsx) |
-| 🎮 仅 cia | [`AIConsole-0.99.36.cia`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases/download/v0.99.36/AIConsole-0.99.36.cia) |
+| 📦 完整包（推荐） | [`AIConsole-0.99.36-pack.zip`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/raw/release-assets-v0.99.36/AIConsole-0.99.36-pack.zip) |
+| 🔧 仅 3dsx | [`AIConsole-0.99.36.3dsx`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/raw/release-assets-v0.99.36/AIConsole-0.99.36.3dsx) |
+| 🎮 仅 cia | [`AIConsole-0.99.36.cia`](https://github.com/mgeuddlyii/3ds-ai-agent-tool/raw/release-assets-v0.99.36/AIConsole-0.99.36.cia) |
 | 📋 所有版本 | [Releases 列表](https://github.com/mgeuddlyii/3ds-ai-agent-tool/releases) |
 
 ### 包里的东西
