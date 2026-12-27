@@ -135,6 +135,9 @@ void r_get_offset(float *dx, float *dy);
 void r_pixel(float x, float y, RColor c);
 void r_rect(const Rect *r, RColor c);
 void r_frame_rect(const Rect *r, RColor c, float thickness);
+/* 圆角矩形（填充 / 描边）。radius<=0 时退化为直角。 */
+void r_round_rect(const Rect *r, RColor c, float radius);
+void r_round_frame(const Rect *r, RColor c, float thickness, float radius);
 void r_hline(float x, float y, float w, RColor c);
 void r_vline(float x, float y, float h, RColor c);
 

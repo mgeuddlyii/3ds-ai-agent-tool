@@ -569,6 +569,23 @@ ActionId actions_parse(const char *reply, char *clean, size_t clean_cap,
     memcpy(hdr, p + strlen(MARK_OPEN), hlen);
     hdr[hlen] = '\0';
 
+    /* ★ 2026-12-27：跳过动作名前的空白 —— AGENT.md 教模型写的正是
+     *   `[[ACT: file.write ...]]`（冒号后带空格），真实模型也照这么写，
+     *   而这里原来直接从冒号后取头 → hdr=" file.write ..." → hdr_match
+     *   首字符对不上 → 整个动作被当成 ACT_UNKNOWN（实测 deepseek
+     *   返回 report.html 时 status 记「不认识的动作 name=report.html」）。
+     *   只吃空格/制表符（不碰换行），动作名仍是完整匹配。 */
+    {
+        size_t lead = 0;
+        while (hdr[lead] == ' ' || hdr[lead] == '\t')
+            ++lead;
+        if (lead > 0) {
+            if (hdr[lead] == '\0')
+                goto none;
+            memmove(hdr, hdr + lead, strlen(hdr + lead) + 1);
+        }
+    }
+
     if (out) {
         /* 动作名必须是**完整的一段**（后面跟空格或结束），不能只是前缀。
          * 早先用 strncmp(hdr,"file.write",10)，于是 "file.writeX" 也会被
@@ -625,6 +642,19 @@ ActionId actions_parse(const char *reply, char *clean, size_t clean_cap,
              * 越权尝试咽进肚子里，而那正是最该被看见的东西。
              * 这里不执行任何东西，只是让上层弹一句"我不认识它"。 */
             out->id = ACT_UNKNOWN;
+
+        /* ---- 模型原样写的动作名（到空白为止，留 39 字节够任何合法名字）----
+         * 只有 ACT_UNKNOWN 会用到它：回灌那句话要说清"你写的 xxx 不在表里"，
+         * 模型才知道该改哪个词（见 actions.h 里 actname 的说明）。 */
+        {
+            size_t i = 0;
+
+            while (hdr[i] && hdr[i] != ' ' && hdr[i] != '\t' && i < sizeof out->actname - 1) {
+                out->actname[i] = hdr[i];
+                ++i;
+            }
+            out->actname[i] = '\0';
+        }
 
         /* ---- 参数：name=xxx ---- */
         arg_get(hdr, "name=", out->name, sizeof out->name);
@@ -876,6 +906,19 @@ void actions_audit(const char *verdict, const ActionReq *req, const char *detail
         snprintf(subj, sizeof subj, "%s=%s",
                  req->key[0] ? req->key : "-",
                  req->value[0] ? req->value : "?");
+    } else if (req && req->id == ACT_UNKNOWN && req->actname[0]) {
+        /* ★ 2026-12-27：**不认识的动作，主语必须是"它写的是什么"**。
+         *
+         *   原来这一支落到下面的 else，记成 "name=<参数里的文件名>" ——
+         *   于是一行审计长这样：
+         *     DENY | 一个不认识的动作 | name=agent_demo.txt | …
+         *   事后拿这行去查，只能知道"它想动 agent_demo.txt"，看不出
+         *   **它到底调用了哪个不存在的动作名** —— 而那正是唯一能改对的东西
+         *   （模型写错的是谓词，不是参数）。
+         *
+         *   这与上面 locale/设置类那两段的道理一样：审计的价值全在
+         *   "事后能查出到底发生了什么"，主语记错了等于没记。 */
+        snprintf(subj, sizeof subj, "act=%s", req->actname);
     } else {
         snprintf(subj, sizeof subj, "name=%s",
                  (req && req->name[0]) ? req->name : "-");
@@ -945,6 +988,26 @@ bool actions_cfg_key_is_bool(int i)
  * 免得"为了编译过"去复制第二份实现：两份解析会各自漂移，
  * 然后同一种输入在两个动作里得到不同的结论。 */
 static bool val_int(const char *v, long *out);
+
+/* 这个动作能不能执行 —— 全库唯一判据（见 actions.h 的说明）。
+ *
+ * 每加一个动作，这里必须显式加一条 —— 不能写成 `id != ACT_UNKNOWN`。
+ * 那种写法会在 next 动作加进来的那一刻**默认放行**它，
+ * 而"新动作默认能不能执行"这件事是必须由人拍板的，不该由写法决定。 */
+bool actions_can_run(ActionId id)
+{
+    /* 设置类、只读类、安装类、文件与凭据类，四类谓词各管一片；
+     * file.write / file.fetch 不在任何谓词里，单独列。 */
+    return id == ACT_FILE_WRITE
+        || id == ACT_FILE_FETCH
+        || id == ACT_PKG_INSTALL
+        || id == ACT_LOCALE_SET
+        || id == ACT_LOCALE_CLEAR
+        || actions_is_setting(id)
+        || actions_is_readonly(id)
+        || actions_is_install(id)
+        || actions_is_fileop(id);
+}
 
 bool actions_is_setting(ActionId id)
 {

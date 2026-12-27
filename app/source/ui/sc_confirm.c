@@ -109,25 +109,15 @@ static void store_result(const char *s)
 
 /* 只有白名单里的动作才谈得上"允许"。
  *
- * 每加一个动作，这里必须显式加一条 —— 不能写成 `id != ACT_UNKNOWN`。
- * 那种写法会在 next 动作加进来的那一刻**默认放行**它，
- * 而"新动作默认能不能执行"这件事是必须由人拍板的，不该由写法决定。 */
+ * ★★ 2026-12-27：判定本体搬到 shared 的 `actions_can_run()` 了。
+ *   原来这里是一份手抄的白名单，对话屏另有一份"要不要弹这一屏"的隐含判断；
+ *   两份必然走偏 —— 走偏的后果是用户报的那个大 bug（见 actions.h 注释）。
+ *   现在两边问同一个函数，答案只可能有一个。 */
 static bool can_allow(void)
 {
     if (!g_have)
         return false;
-    /* 设置类一并在这里放行 —— 它们改的只是本机配置，
-     * 风险面比 file.write 小，但同样要过这一屏（用户要看见
-     * "它要把安全等级从 L0 提到 L1"这句话，才谈得上决定）。 */
-    return g_req.id == ACT_FILE_WRITE
-        || g_req.id == ACT_FILE_FETCH
-        || g_req.id == ACT_PKG_INSTALL
-        || g_req.id == ACT_LOCALE_SET
-        || g_req.id == ACT_LOCALE_CLEAR
-        || actions_is_setting(g_req.id)
-        || actions_is_readonly(g_req.id)
-        || actions_is_install(g_req.id)
-        || actions_is_fileop(g_req.id);
+    return actions_can_run(g_req.id);
 }
 
 /* 把 s 截到不超过 max 字节，且**不切开 UTF-8 字符**。
@@ -957,6 +947,36 @@ static void do_confirm_key(void)
 static void confirm_handle(u32 down, u32 held)
 {
     (void)held;
+
+    /* ★★ 2026-12-27：白名单外的动作（ACT_UNKNOWN）走到这里 —— **不能只是 app_pop()**。
+     *
+     *   用户报的 bug 原话：「AI 想做一个动作，弹一个提示框说那个任务不在白名单内，
+     *   然后返回，对话流也被切断了……L5 级为什么会弹出这种？」
+     *
+     *   旧代码这一支只有 `app_pop()`：不回灌结果、不置 auto_continue。
+     *   于是一退出去对话屏，模型既不知道"上一步失败了"，也没有下一轮请求，
+     *   整个多步任务就停在那儿 —— 屏幕上看起来像 AI 罢工了。
+     *
+     *   现在按"拒绝"一样对待（deny 那条路一直是全的）：审计 + 回灌 + 事件 + 续跑。
+     *   注意 0.99.32 起对话屏已经在**源头**不弹这一屏了（见 sc_chat.c），
+     *   这里保留兜底是为了"万一还有别的路径推进来"也不至于再断一次链。 */
+    if (!g_done && !can_allow()) {
+        char line[160];
+
+        actions_audit("DENY", &g_req, "动作不在白名单内，未执行");
+        snprintf(line, sizeof line, S(S1057),
+                 g_req.actname[0] ? g_req.actname : "?");
+        store_result(line);
+        {
+            char ev[200];
+            snprintf(ev, sizeof ev, S(S1058),
+                     g_req.actname[0] ? g_req.actname : actions_verb(g_req.id));
+            app_act_event_set(ev);
+        }
+        app_note("action: %s not in whitelist -> deny + continue",
+                 g_req.actname[0] ? g_req.actname : "-");
+        app_auto_continue_set(true);
+    }
 
     if (g_done || !can_allow()) {
         if (down & (KEY_A | KEY_B)) {

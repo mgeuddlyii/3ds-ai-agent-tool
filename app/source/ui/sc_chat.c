@@ -130,6 +130,9 @@ typedef struct {
      * 要打开的真实路径（file.write 在 L4/L5 下可以是 out/ 之外的绝对路径）。 */
     char label[80];
     char fpath[200];
+    /* 2026-12-27：代码/HTML 卡片展开状态（默认折叠，只预览前两行；
+     * 下屏页眉「展开/收起」切换）。按消息独立记，翻上去看旧卡片仍保持原样。 */
+    bool code_open;
 } Msg;
 
 static Msg  g_msgs[CHAT_MAX];
@@ -241,7 +244,8 @@ static const Rect CHAT_BTN_KBD  = { W_BOT_MARGIN + CHAT_BTN_W + 12.0f,
  *   "录 12.3s"=69 都会越过按钮框 —— 只是没有一趟验收在录音态渲染对话屏，
  *   所以这个溢出一直没被护栏抓到。真机上手指按着 ZL 说话时，那个标签
  *   会画出按钮、压到页眉上去。 */
-#define CHAT_BTN_MIC_W 70.0f
+/* 2026-12-27：文案从「语音 ZL」改为「按住ZL说话」，按钮加宽到 96 装得下。 */
+#define CHAT_BTN_MIC_W 96.0f
 #define CHAT_BTN_MIC_H 19.0f
 static const Rect CHAT_BTN_MIC = { R_BOT_W - W_BOT_MARGIN - CHAT_BTN_MIC_W,
                                    3.0f,
@@ -299,12 +303,15 @@ static const Rect CHAT_BTN_TLVL = { 48.0f, 3.0f,
  *   build_request（一个本地剧本、一个自己的 samantha 接口），
  *   chat_ctx_estimate / chat_last_request_len 对它们没有意义。
  *   画一个环告诉演示用户"你用了 0 字节上下文"是撒谎。 */
-#define CTX_RING_CX   296.0f
-#define CTX_RING_CY    66.0f
-#define CTX_RING_R_OUT 13.0f
-#define CTX_RING_R_IN   9.0f
-static const Rect CTX_RING_HIT = { CTX_RING_CX - 15.0f, CTX_RING_CY - 15.0f,
-                                   30.0f, 30.0f, 0 };
+/* ★ 2026-12-28：环改画在**下屏页眉右侧**（选项格）。
+ *   旧坐标 (296,66) 属于旧的"输入框视图"，而那条路在 0.99.25 改版后
+ *   已经走不到了 —— 环画不出来也点不到（用户："那个环到底在哪？"）。
+ *   现在：页眉上一枚 10/6 的小环 + 左侧百分比，整块 70×24 都能点。 */
+#define CTX_RING_CX   293.0f
+#define CTX_RING_CY    12.0f
+#define CTX_RING_R_OUT 10.0f
+#define CTX_RING_R_IN   6.0f
+static const Rect CTX_RING_HIT = { 240.0f, 0.0f, 70.0f, 24.0f, 0 };
 
 /* 输入区右端。环占着 x281..311，所以折行宽从 300 收到 268
  * （x10..278）。少 32px ≈ 2 个全角字，换来环不压字。 */
@@ -330,6 +337,11 @@ static bool g_have_key;
  * "读一次就清掉"这个约定才不会漏。
  * 它解决的是：动作机制原本单向（模型 → 动作 → 显示给用户），
  * 模型拿不到自己动作的结果，于是只读类动作没有意义。 */
+
+/* 前向声明：do_real_send 里"未知动作回灌 + 续跑"要用到后面这两个
+ * （定义在 §动作续跑 一节）。放这儿是因为 do_real_send 在上面。 */
+static void auto_continue(void);
+static void push_act_event(void);
 
 /* 豆包服务端给的会话 id；空串 = 下一次让服务端新建。
  *
@@ -603,6 +615,9 @@ static const char *kind_badge(MsgKind k)
  *   body_code_card / chat_run_btn_draw。只在头行**完整落在阅读区里**时
  *   g_run_shown 为真（render_top 每帧先清、画到那一行再置）。 */
 static bool g_run_shown;
+/* 2026-12-27：本帧阅读区里可见的「带代码的消息」下标（卡片或 ``` 围栏），
+ * 供下屏页眉的「展开/收起」按钮用；-1 = 没有。每帧 render_top 复位。 */
+static int  g_code_vis = -1;
 static char g_run_label[80];
 static char g_run_path[200];
 
@@ -1119,18 +1134,19 @@ static void cell_copy(const char *c, size_t l, char *out, size_t cap)
     out[l] = '\0';
 }
 
-/* 画一块代码（围栏之间）。返回占用行数。 */
-static int body_code(const char *p, const char *end,
-                     float x, float y_in, float w, bool draw, float *y_out)
+/* 画一块代码（围栏之间）。max_show>0 表示只显示前 max_show 个折行、
+ * 其余只计数不画（折叠态）；*hidden 回收被藏起来的行数。
+ * 返回**实际画出的**行数，y_out 也按画出的推进 —— 数/画/高度三者同源。 */
+static int body_code_ex(const char *p, const char *end,
+                        float x, float y_in, float w, bool draw,
+                        int max_show, float *y_out, int *hidden)
 {
     const int lh = text_line_h();
     float y = y_in;
-    int   lines = 0;
+    int   shown = 0, total = 0;
 
     while (p < end) {
         const char *e = ln_end(p);
-        /* static：CHAT_AITXT 涨到 8.4KB 后放栈上太深（body_layout→body_code
-         * 本来就在一条有名的深链里）；渲染单线程、不递归，静态安全。 */
         static char tmp[CHAT_AITXT + 8];
         size_t n = (size_t)(e - p);
 
@@ -1139,39 +1155,43 @@ static int body_code(const char *p, const char *end,
         memcpy(tmp, p, n);
         tmp[n] = '\0';
 
-        /* 代码行可能超宽（一行 JSON 之类），照样折行 ——
-         * 截断会把用户最想看的那半句吃掉。 */
         int sub = text_line_count(tmp, (int)(w - 10.0f));
 
         if (sub < 1)
             sub = 1;
+        total += sub;
 
-        if (draw) {
-            /* 底色 + 左侧竖条：一眼能看出"这是代码，不是我说的话"。
-             * 只在围栏内画，不画外层大框 —— 大框会和消息左侧色带打架。
-             * ★ 2026-12-20：只画落在阅读区里的行。长代码块（HTML 代码框可达
-             *   8KB、200 多行）每帧全画会明显拖帧 —— 上面的行/下面看不到的
-             *   行本来就被裁剪框裁掉，画了也看不见。计数不受影响。 */
-            float y1 = y + (float)(sub * lh);
+        if (max_show <= 0 || shown < max_show) {
+            if (draw) {
+                float y1 = y + (float)(sub * lh);
 
-            if (y1 > (float)W_TOP_CONTENT_Y &&
-                y < (float)W_TOP_CONTENT_B) {
-                r_rect(&(Rect){ x, y, w, (float)(sub * lh), 0 }, w_c(C_SLOT_PANEL));
-                r_rect(&(Rect){ x, y, 2.0f, (float)(sub * lh), 0 }, w_c(C_SLOT_ACCENT));
-                w_wrap(x + 8.0f, y, w - 10.0f, tmp, w_c(C_SLOT_FG), lh);
+                if (y1 > (float)W_TOP_CONTENT_Y &&
+                    y < (float)W_TOP_CONTENT_B) {
+                    r_rect(&(Rect){ x, y, w, (float)(sub * lh), 0 }, w_c(C_SLOT_PANEL));
+                    r_rect(&(Rect){ x, y, 2.0f, (float)(sub * lh), 0 }, w_c(C_SLOT_ACCENT));
+                    w_wrap(x + 8.0f, y, w - 10.0f, tmp, w_c(C_SLOT_FG), lh);
+                }
             }
+            y += (float)(sub * lh);
+            shown += sub;
         }
-        y += (float)(sub * lh);
-        lines += sub;
 
         p = e;
         if (*p == '\n')
             ++p;
     }
 
+    if (hidden)
+        *hidden = (max_show > 0 && total > shown) ? (total - shown) : 0;
     if (y_out)
         *y_out = y;
-    return lines;
+    return shown;
+}
+
+static int body_code(const char *p, const char *end,
+                     float x, float y_in, float w, bool draw, float *y_out)
+{
+    return body_code_ex(p, end, x, y_in, w, draw, 0, y_out, NULL);
 }
 
 /* 画一张表格（表头 + 数据行，分隔行不占高度）。返回占用行数。
@@ -1340,17 +1360,45 @@ static int body_table(const char *start, const char *end,
     return lines;
 }
 
-/* ★★ 2026-12-20：MSG_CODE 的绘制 —— 带「文件名 + ▶ 运行」头行的代码框。
- *   行数 = 1（头行）+ body_code 的内容行数；draw=false(probe) 与 draw=true
- *   走同一个函数，高度不会漂（漂一行就会叠到下一条消息上 —— 这是 12-18 修过的老坑）。 */
+/* 折叠代码尾注行：…… 另有 N 行已折叠。计数与绘制同源。 */
+static int body_fold_note(int hidden, float x, float y_in, float w,
+                          bool draw, float *y_out)
+{
+    char  note[48];
+    int   lh = text_line_h();
+    int   n;
+    float y = y_in;
+
+    if (hidden <= 0) {
+        if (y_out) *y_out = y;
+        return 0;
+    }
+    snprintf(note, sizeof note, "…… 另有 %d 行已折叠", hidden);
+    n = text_line_count(note, (int)(w - 10.0f));
+    if (n < 1) n = 1;
+    if (draw)
+        w_wrap(x + 8.0f, y, w - 10.0f, note, w_c(C_SLOT_MUTED), lh);
+    y += (float)(n * lh);
+    if (y_out) *y_out = y;
+    return n;
+}
+
+/* ★★ 2026-12-20 / 2026-12-27：MSG_CODE 的绘制 —— 带「文件名 + ▶ 运行」头行的代码框。
+ *   新增：默认**折叠**，只显示头行 + 前 2 行预览 + 「另有 N 行已折叠」；
+ *   下屏页眉「展开/收起」切 g_msgs[i].code_open 看全文（HTML 可达 8KB/200 行，
+ *   全量铺开会把消息流整个吞掉，用户翻不到别的消息）。 */
 static int body_code_card(int i, float x, float y_in, float w,
                           bool draw, float *y_out)
 {
     const int   lh = text_line_h();
     const char *s  = g_msgs[i].text;
     const bool  runnable = g_msgs[i].fpath[0] != '\0';
+    const bool  open = g_msgs[i].code_open;
     float y = y_in;
-    int   lines = 0;
+    int   lines = 0, hidden = 0, shown;
+
+    if (draw)
+        g_code_vis = i;             /* 下屏出现「展开/收起」按钮 */
 
     if (draw) {
         const char *rl = runnable ? run_btn_text() : NULL;
@@ -1359,8 +1407,8 @@ static int body_code_card(int i, float x, float y_in, float w,
         float       bx = x + w - bw - 2.0f;
         Rect        hb = { x, y, w, (float)lh, 0 };
 
-        r_rect(&hb, w_c(C_SLOT_ACC_LT));
-        r_frame_rect(&hb, w_c(C_SLOT_ACCENT), 1);
+        r_round_rect(&hb, w_c(C_SLOT_ACC_LT), 4.0f);
+        r_round_frame(&hb, w_c(C_SLOT_ACCENT), 1.0f, 4.0f);
         r_text(&(Rect){ x + 6.0f, y + 1.0f,
                         w - (float)(rl ? tw + 26 : 12), (float)lh, 0 },
                g_msgs[i].label[0] ? g_msgs[i].label : "?",
@@ -1368,14 +1416,12 @@ static int body_code_card(int i, float x, float y_in, float w,
         if (rl) {
             Rect br = { bx, y + 2.0f, bw, (float)(lh - 4), 0 };
 
-            r_rect(&br, w_c(C_SLOT_ACCENT));
+            r_round_rect(&br, w_c(C_SLOT_ACCENT), 3.0f);
             r_text(&(Rect){ br.x + 6.0f,
                             y + 2.0f + ((float)(lh - 4) - 16.0f) / 2.0f,
                             (float)tw, 16.0f, 0 },
                    rl, w_c(C_SLOT_BG));
 
-            /* 头行（那颗按钮）**完整**在阅读区里 → 下屏才出现可点的那颗。
-             * 滚到上面/下面看不到它的时候，这里不算 —— 下屏也就没有按钮。 */
             if (y >= (float)W_TOP_CONTENT_Y &&
                 y + (float)lh <= (float)W_TOP_CONTENT_B) {
                 g_run_shown = true;
@@ -1389,10 +1435,39 @@ static int body_code_card(int i, float x, float y_in, float w,
     y += (float)lh;
     lines += 1;
 
-    lines += body_code(s, s + strlen(s), x, y, w, draw, &y);
+    shown = body_code_ex(s, s + strlen(s), x, y, w, draw,
+                         open ? 0 : 2, &y, &hidden);
+    lines += shown;
+    lines += body_fold_note(hidden, x, y, w, draw, &y);
     if (y_out)
         *y_out = y;
     return lines;
+}
+
+/* 动作步骤卡（MSG_ACTION）：圆角小卡 + 左侧主色条 +「动作 · 结果」。
+ * 与普通 AI 正文/用户气泡一眼区分，像 Agent 软件里的工具调用记录。 */
+static int body_action_card(int i, float x, float y_in, float w,
+                            bool draw, float *y_out)
+{
+    static char tmp[CHAT_AITXT + 16];
+    const int   lh = text_line_h();
+    int         n;
+
+    snprintf(tmp, sizeof tmp, "动作 · %s", g_msgs[i].text);
+    n = text_line_count(tmp, (int)(w - 16.0f));
+    if (n < 1) n = 1;
+    if (draw) {
+        Rect r = { x, y_in, w, (float)(n * lh), 0 };
+
+        r_round_rect(&r, w_c(C_SLOT_ACC_LT), 5.0f);
+        r_round_frame(&r, w_c(C_SLOT_LINE), 1.0f, 5.0f);
+        r_round_rect(&(Rect){ x + 4.0f, y_in + 3.0f, 3.0f,
+                             (float)(n * lh) - 6.0f, 0 },
+                     w_c(C_SLOT_ACCENT), 1.5f);
+        w_wrap(x + 11.0f, y_in, w - 16.0f, tmp, w_c(C_SLOT_ACC_DK), lh);
+    }
+    if (y_out) *y_out = y_in + (float)(n * lh);
+    return n;
 }
 
 /* 正文（不含 badge）。返回行数。 */
@@ -1404,6 +1479,8 @@ static int body_layout(int i, float x, float y_in, float w,
     /* ★ 2026-12-20：file.write 写出的 HTML 走独立代码框消息（见 push_html_card） */
     if (g_msgs[i].kind == MSG_CODE)
         return body_code_card(i, x, y_in, w, draw, y_out);
+    if (g_msgs[i].kind == MSG_ACTION)
+        return body_action_card(i, x, y_in, w, draw, y_out);
     const char *s = g_msgs[i].text;
     const RColor fg = kind_color(g_msgs[i].kind);
     const int lh = text_line_h();
@@ -1441,12 +1518,21 @@ static int body_layout(int i, float x, float y_in, float w,
                 badge_done = true;
             }
 
-            /* close == NULL：流式还没吐完结束围栏，按"到末尾都是代码"画 */
+            /* close == NULL：流式还没吐完结束围栏，按"到末尾都是代码"画
+             * 2026-12-27：默认折叠只显示前 3 个折行 + "另有 N 行已折叠"，
+             * 展开态（code_open）才全画 —— 与 HTML 卡片共用同一枚页眉按钮。 */
             {
                 const char *endp = close ? close : q;
-                int n = body_code(begin, endp, x, y, w, draw, &y);
+                const bool  copen = g_msgs[i].code_open;
+                int         hidden = 0;
+                int         n;
 
+                if (draw && endp > begin)
+                    g_code_vis = i;
+                n = body_code_ex(begin, endp, x, y, w, draw,
+                                 copen ? 0 : 3, &y, &hidden);
                 lines += n;
+                lines += body_fold_note(hidden, x, y, w, draw, &y);
                 p = close ? ln_end(close) : q;
                 if (*p == '\n') ++p;
                 continue;
@@ -1789,6 +1875,7 @@ static int push_msg_ts(MsgKind kind, const char *text, bool in_ctx,
     g_msgs[g_count].kind = kind;
     g_msgs[g_count].label[0] = '\0';
     g_msgs[g_count].fpath[0] = '\0';
+    g_msgs[g_count].code_open = false;
     g_msgs[g_count].think     = NULL;
     g_msgs[g_count].think_cap = 0;
     g_msgs[g_count].think_len = 0;
@@ -2061,6 +2148,11 @@ static void voice_finish(void)
  * 而真正的状态块在 asr_apply 之后（见下方"异步识别"那一段）。 */
 static u64 g_asr_t0;
 
+/* 前向声明：asr_apply 要把语音结果放到"看得见的文本框"里，会调它们
+ * （定义在后面的键盘格一节）。 */
+static void chat_ime_enter(void);
+static void chat_tab_after(int prev);
+
 static void asr_apply(const AsrResult *src, size_t n)
 {
     AsrResult r = *src;
@@ -2104,6 +2196,33 @@ static void asr_apply(const AsrResult *src, size_t n)
         } else {
             snprintf(g_input, CHAT_TEXT, "%s", r.text);
             r.truncated = true;
+        }
+
+        /* ★★ 2026-12-27 用户报的 bug：「语音系统返回的内容应该在文本框上面啊，
+         *   但是里头却不会返回。」
+         *
+         *   根因是**显示位置与写入位置错位**，不是识别没结果：
+         *   ① 上面把识别文字追加到 `g_input` 末尾，但文本光标 `g_cur` 还停在
+         *      老位置（空输入时是 0）。内容框只显示光标附近两行 —— 新追加的
+         *      整段落在视野外，字在缓冲里、屏幕上没有。
+         *   ② 一进对话页默认停在「选项」格（g_tab==0），这一格**根本不画
+         *      输入框**（画的是选项列表）。在这里按住 ZL 说完话，结果没有
+         *      任何可见的地方，只剩状态行一行小字。
+         *
+         *   现在两处一起修：
+         *     · 光标移到文本末尾，让刚说的字落在内容框可见范围；
+         *     · 若当前不在键盘格（或输入法没展开），自动切到键盘格并展开，
+         *       让"文本框"出现在屏幕上、结果就摆在里面。 */
+        if (app_current() == SCREEN_CHAT) {
+            int prev = g_tab;
+
+            if (g_tab != 1) {
+                g_tab = 1;
+                chat_tab_after(prev);       /* g_tab==1 时内部调 chat_ime_enter */
+            }
+            if (!dockui_ime_active())
+                chat_ime_enter();
+            dockui_ime_cursor_end();
         }
 
         app_voice_report(1);
@@ -3269,6 +3388,53 @@ static void do_real_send(void)
                 app_note("ask: q=%d bytes opts=%s",
                          (int)strlen(g_ask_q), g_ask_opts);
             } else if (act != ACT_NONE) {
+                /* ★★ 2026-12-27：**白名单外的动作，根本不推确认屏。**
+                 *
+                 *   用户报的大 bug 原话：「AI 想做一个动作，弹一个提示框说那个
+                 *   任务不在白名单内，然后返回，对话流也被切断了……就算是
+                 *   L4、L3 也不该弹出这种东西啊。」
+                 *
+                 *   为什么原来那条路必然断链：确认屏对这类动作只有「返回」一个
+                 *   按钮（can_allow() 为假），按下去 `app_pop()` —— 既不回灌
+                 *   结果也不置 auto_continue。退回对话屏后模型既不知道"上一步
+                 *   失败了"，也没有下一轮请求，多步任务就停在那里。
+                 *
+                 *   而这一屏本来就**不该出现**：确认屏的语义是"它要做一件
+                 *   有风险的事，你批不批"。一个根本不会执行的动作没有可批的
+                 *   东西 —— 弹屏只是让用户替模型的笔误做决定。
+                 *
+                 *   现在改成对话内联一条步骤卡（MSG_ACTION），并且照拒绝那样
+                 *   三口齐下：回灌结果（说清哪个动作名不认得）、审计留痕、
+                 *   自动续跑 —— 模型拿到这句话就能改对名字重发。
+                 *
+                 *   注意判据用 shared 的 actions_can_run()，与确认屏同一个答案。
+                 *   以前这里只有隐含的"未知就弹屏"，两份判断必然走偏。 */
+                if (!actions_can_run(act)) {
+                    char note[160], ev[200];
+                    const char *as = req.actname[0] ? req.actname : "?";
+
+                    snprintf(note, sizeof note, S(S1057), as);
+                    app_act_result_store(note);
+
+                    snprintf(ev, sizeof ev, S(S1058), as);
+                    app_act_event_set(ev);
+
+                    actions_audit("DENY", &req, "动作不在白名单内，未执行");
+                    push_act_event();       /* 步骤卡进对话流（不进上下文） */
+
+                    /* 这条日志是**唯一**能证明"回灌那句话真的进了缓冲"的证据。
+                     * 确认屏那条路有 store_result() 帮忙记（它在日志里留 120 字节
+                     * 的头），对话屏这条内联路没有 —— 而这一趟要验的恰恰是
+                     * "模型下一轮能不能看到自己写错了什么"。不记就验不到，
+                     * 只能靠界面截图猜（截图看不出 system 消息里有什么）。 */
+                    app_note("act result(%d B): %s", (int)strlen(note), note);
+                    app_note("action: unknown '%s' -> inline notice + continue", as);
+
+                    app_auto_continue_set(true);
+                    auto_continue();
+                    return;
+                }
+
                 actions_set_pending(&req);
                 g_action_ready = true;
                 app_note("action: parsed %s name=%s",
@@ -3624,6 +3790,16 @@ void chat_reload_project(void)
     proj_slot(slot, sizeof slot);
     chatlog_set_slot(slot);
 
+    /* 项目切到哪家，本轮就用哪家：同步掉进屏时缓存的 g_provider（key.txt 等），
+     * 否则 chat_provider() 优先读 g_provider，会把刚选的项目 provider 盖掉。 */
+    {
+        const Project *ap = projects_at(projects_active());
+        if (ap && ap->provider[0]) {
+            snprintf(g_provider, sizeof g_provider, "%s", ap->provider);
+            snprintf(g_model, sizeof g_model, "%s", ap->model);
+        }
+    }
+
     /* 消息表清空重建。不清的话新任务的历史会**接**在旧任务的后面，
      * 而那正是用户抱怨的现象（"换项目了但上屏没变"）。
      * ★ 2026-12-27：思考缓冲是堆上动态的，清空前先逐条 free（否则泄漏）。 */
@@ -3844,10 +4020,18 @@ static void chat_enter(void)
         g_have_key = true;
     } else {
         CredFile cf;
+        const Project *ap = projects_at(projects_active());
         g_have_key = credfile_scan(&cf);
         snprintf(g_key, sizeof g_key, "%s", cf.key);
-        snprintf(g_provider, sizeof g_provider, "%s", cf.provider);
-        snprintf(g_model, sizeof g_model, "%s", cf.model);
+        if (ap && ap->provider[0] &&
+            provider_find(ap->provider)->fmt == PROVIDER_FMT_DOUBAO) {
+            /* 项目绑了豆包：凭据是登录态而不是 key.txt，别让 key.txt 把服务商盖回去 */
+            snprintf(g_provider, sizeof g_provider, "%s", ap->provider);
+            snprintf(g_model, sizeof g_model, "%s", ap->model);
+        } else {
+            snprintf(g_provider, sizeof g_provider, "%s", cf.provider);
+            snprintf(g_model, sizeof g_model, "%s", cf.model);
+        }
     }
 
     /* 这里**曾经**有一道守卫：钥匙来源的 provider 与 config.ai.provider 不一致时
@@ -3925,6 +4109,8 @@ static void chat_enter(void)
                        g_have_key ? S(S0153) : S(S0154));
     boot_mark("chat_enter", "done provider=%s key=%d",
               chat_provider()->name, (int)g_have_key);
+    app_note("chat: provider=%s model=%s",
+             chat_provider()->name, chat_provider()->default_model);
 
     /* ★ 从确认屏回来 = 刚刚执行过一个动作，结果在回灌缓冲里等着。
      *   放在 chat_enter 的**最后**：前面那些复位（g_pending/g_pending_slot）
@@ -4034,9 +4220,12 @@ static void ctx_ring_draw(float frac)
     /* 未用 = 浅；已用 = **更强的那一档**。白天用 ACC_DK（深青）满足
      * "用过的更深"；黑夜底下再谈"更深"是看不见的，那一侧的等价物是
      * 更亮更饱和，所以用 ACCENT。两个主题下"已用"都从背景里跳出来。 */
-    const RColor track = w_c(C_SLOT_ACC_LT);
-    const RColor used  = (w_theme_current() == W_THEME_DARK)
+    /* 2026-12-28：画在页眉上 —— 亮色页眉(主色)上用深青轨+白环；
+     * 暗色页眉(暗青)上用亮青轨+近白环。 */
+    const RColor track = (w_theme_current() == W_THEME_DARK)
                          ? w_c(C_SLOT_ACCENT) : w_c(C_SLOT_ACC_DK);
+    const RColor used  = (w_theme_current() == W_THEME_DARK)
+                         ? w_c(C_SLOT_FG) : w_c(C_SLOT_BG);
     float theta = 0.0f, ct = 1.0f, st = 0.0f;
     int   x, y;
 
@@ -4111,6 +4300,29 @@ static int ctx_ring_pct(void)
             return 100;
         return used * 100 / budget;
     }
+}
+
+/* ★ 2026-12-28：选项格页眉右侧的用量环 + 百分比（点它开用量弹窗）。
+ *   刷新节流、预估口径都在 ctx_ring_refresh / ctx_ring_pct 里；
+ *   这里只负责把它画到页眉上。 */
+static void chat_ctx_ring_draw(void)
+{
+    char  buf[8];
+    int   pct, tw;
+    RColor fg = (w_theme_current() == W_THEME_DARK) ? w_c(C_SLOT_FG)
+                                                    : w_c(C_SLOT_BG);
+
+    /* 2026-12-27：不再常驻显示 —— 只在流式请求进行中（用量正在变化时）露出来，
+     * 空闲时页眉保持干净；点它仍可打开用量弹窗。 */
+    if (!ctx_ring_visible() || g_live_slot < 0)
+        return;
+    ctx_ring_refresh();
+    pct = ctx_ring_pct();
+    ctx_ring_draw((float)pct / 100.0f);
+    snprintf(buf, sizeof buf, "%d%%", pct);
+    tw = text_width(buf);
+    r_text(&(Rect){ CTX_RING_CX - 14.0f - (float)tw, 4.0f, (float)tw, 16, 0 },
+           buf, fg);
 }
 
 /* 把 token 数写成"人读的量级"：262144 → 262K，1048576 → 1.0M。
@@ -4264,6 +4476,8 @@ static void cycle_think_level(int delta)
     app_status_set(S(S0581), thinking_name(want));
 }
 
+static void chat_rail_draw(void);
+
 static void render_top(void)
 {
     /* ★ 2026-10-28 字号可调：阅读区按设置放大（只影响正文，不动按钮/表格）。
@@ -4272,13 +4486,12 @@ static void render_top(void)
 
     const float x = (float)W_TOP_MARGIN;
     const float w = (float)W_TOP_USABLE;
-    char right[40];
-    const ProviderDef *p = chat_provider();
 
-    /* 右上角写服务商名。离线演示时不写 "demo" —— 那是内部标识，用户看不懂，
-     * 直接写明"离线演示"。这个状态必须一眼可见，否则用户会以为真连上了。 */
-    snprintf(right, sizeof right, "%s", chat_offline() ? S(S0155) : p->name);
-    w_top_header(g_translate ? S(S0893) : S(S0156), right);
+    /* ★★ 2026-12-27 用户要求：「选项/键盘/项目/文件」滑轨挪到**上屏最上面的蓝带子**
+     *   上，把原来蓝带子上的标题标志（「对话」/「翻译」和服务商名）去掉。
+     *   好处：下屏被自绘输入法整屏接管时，上屏蓝带子上的滑轨依然在，
+     *   用户随时知道自己当前在哪一格、按 L/R 切到了哪。 */
+    w_top_header("", NULL);
 
     float bottom = (float)W_TOP_CONTENT_B;
 
@@ -4294,6 +4507,7 @@ static void render_top(void)
     /* ★ 2026-12-20：本帧「运行」按钮状态从零算（画到在阅读区里的
      *   HTML 代码框头行时才置真；滚出视野就自然没了）。 */
     g_run_shown = false;
+    g_code_vis  = -1;
     g_run_label[0] = '\0';
     g_run_path[0] = '\0';
 
@@ -4326,6 +4540,11 @@ static void render_top(void)
                 continue;
             if (yi > bottom)
                 break;
+            /* ★ 2026-12-28：我说的话铺一条浅青底带（AI 回复仍白底），
+             *   一眼分出谁在说；只画底色，不改高度/滚动。 */
+            if (g_msgs[i].kind == MSG_ME)
+                r_rect(&(Rect){ 0.0f, yi - 2.0f, (float)R_TOP_W, h, 0 },
+                       w_c(C_SLOT_ACC_LT));
             msg_layout(i, x, yi, w, true, NULL);
         }
     }
@@ -4355,7 +4574,7 @@ static void render_top(void)
      * 不写在屏上就没人知道（主循环这时是阻塞的，见 live_flush 的注释）。 */
     {
         char foot2[32];
-        const char *f2 = ctx_ring_visible() ? S(S0907) : "";
+        const char *f2 = "";
 
         if (g_live_slot >= 0) {
             /* 思考阅读浮层开着时 B 先收浮层（见 chat_live_tick），提示要跟着改 */
@@ -4372,6 +4591,9 @@ static void render_top(void)
      * 弹窗才暴露，那种错更难抓。 */
     if (g_ctx_open)
         ctx_popup_top();
+
+    /* 滑轨压在最上面一层，蓝带子上始终可见（不被正文/弹窗盖住）。 */
+    chat_rail_draw();
 }
 
 /* ------------------------------------------------------------------ 下屏滑轨
@@ -4392,11 +4614,13 @@ static void render_top(void)
  *   提示    y 202
  *   页脚    y 214..240
  */
+/* 上屏蓝带子（高 W_TOP_HEADER_H=22）内的 6 格滑轨：
+ *   6×62 + 5×3 = 387，在 400 宽上居中（左右各 6.5px），y=2..19 不压底部分隔线。 */
 #define CHAT_RAIL_N    6
-#define CHAT_RAIL_Y   24.0f
-#define CHAT_RAIL_H   18.0f
-#define CHAT_RAIL_W   44.0f
-#define CHAT_RAIL_GAP  2.0f
+#define CHAT_RAIL_Y    2.0f
+#define CHAT_RAIL_H   17.0f
+#define CHAT_RAIL_W   62.0f
+#define CHAT_RAIL_GAP  3.0f
 
 /* ★ 2026-10-23 用户要求：「把聊天那一页改成选项，加入一些可以及时控制的选项」。
  *
@@ -4414,23 +4638,34 @@ static const char *const CHAT_RAIL_LABEL[CHAT_RAIL_N] = {
 static Rect chat_rail_rect(int i)
 {
     Rect r;
-    /* 右对齐到可用右边界（x=310）：5 格 ×44 + 4 间隙 ×2 = 228 */
-    r.x = (float)(R_BOT_W - W_BOT_MARGIN)
-          - (CHAT_RAIL_N * CHAT_RAIL_W + (CHAT_RAIL_N - 1) * CHAT_RAIL_GAP)
-          + (float)i * (CHAT_RAIL_W + CHAT_RAIL_GAP);
+    const float total = CHAT_RAIL_N * CHAT_RAIL_W + (CHAT_RAIL_N - 1) * CHAT_RAIL_GAP;
+    r.x = ((float)R_TOP_W - total) * 0.5f + (float)i * (CHAT_RAIL_W + CHAT_RAIL_GAP);
     r.y = CHAT_RAIL_Y;
     r.w = CHAT_RAIL_W;
     r.h = CHAT_RAIL_H;
     return r;
 }
 
+/* 画在**上屏蓝带子**上（不是下屏！上屏不能触摸，滑轨只由 L/R 肩键切换）。
+ * 配色按蓝底（浅主题青底、深主题暗青底）保证对比度：选中格是亮色药丸 + 深字，
+ * 未选中是蓝底上的白字，选中态一眼就能认出来。 */
 static void chat_rail_draw(void)
 {
+    const bool dark = (w_theme_current() == W_THEME_DARK);
+    const RColor unsel_fg = dark ? w_c(C_SLOT_FG) : w_c(C_SLOT_BG);
+    const RColor sel_bg   = dark ? w_c(C_SLOT_FG) : w_c(C_SLOT_BG);
+    const RColor sel_fg   = dark ? w_c(C_SLOT_ACC_DK) : w_c(C_SLOT_ACCENT);
+
     for (int i = 0; i < CHAT_RAIL_N; ++i) {
-        Rect r = chat_rail_rect(i);
-        w_button(&r, CHAT_RAIL_LABEL[i],
-                 (i == g_tab ? W_BTN_SELECTED : W_BTN_NORMAL)
-                 | (app_touch_on(&r) ? W_BTN_PRESSED : 0));
+        Rect  r   = chat_rail_rect(i);
+        const bool sel = (i == g_tab);
+        int   tw  = text_width(CHAT_RAIL_LABEL[i]);
+        RColor fg = sel ? sel_fg : unsel_fg;
+
+        if (sel)
+            r_rect(&r, sel_bg);
+        r_text(&(Rect){ r.x + (r.w - (float)tw) / 2.0f, r.y + 0.5f,
+                        (float)tw, 16, 0 }, CHAT_RAIL_LABEL[i], fg);
     }
 }
 
@@ -4461,6 +4696,10 @@ static void chat_ime_enter(void)
 
 static void chat_tab_after(int prev)
 {
+    /* 切出「键盘」格时若自绘输入法还开着，必须收起 —— 否则底屏被 IME 整屏
+     * 占着，顶屏滑轨却已经显示「项目/文件」，上下屏对不上（L/R 切格踩过）。 */
+    if (g_tab != 1 && dockui_ime_active())
+        dockui_ime_close();
     if (g_tab == prev || g_tab <= 0)
         return;
     dockui_init();
@@ -4503,6 +4742,38 @@ static void chat_voice_button_draw(void)
     if (app_touch_on(&CHAT_BTN_MIC))
         mic_flags |= W_BTN_PRESSED;
     w_button(&CHAT_BTN_MIC, mic_lbl, mic_flags);
+}
+
+/* 点按语音按钮的统一动作（页眉「按住ZL说话」和输入法内「语音」钮共用）。 */
+static void chat_mic_tap(void)
+{
+    if (!g_rec && asr_pending()) {
+        app_status_set(S(S0107));
+        vlog("mic tap ignored: asr busy");
+        return;
+    }
+    vlog("mic tap rec=%d", g_rec ? 1 : 0);
+    if (g_rec) { g_touch_arm = false; voice_finish(); }
+    else       { voice_begin(); g_touch_arm = true; }
+}
+
+/* 自绘输入法展开时的语音入口：固定在第三排字母（zxcvbnm 右端到 x=264）
+ * 右边的空位 (266..310, y=124..150)，不碰内容框、不压候选字、不挤底栏。
+ * 让人在打字界面也能一眼看到语音键并点按开关（ZL 肩键同样可用）。 */
+static const Rect CHAT_MIC_IME = { 266.0f, 124.0f, 44.0f, 26.0f, 0 };
+
+static void chat_ime_voice_btn_draw(void)
+{
+    const char *lbl;
+    int flags = W_BTN_NORMAL;
+
+    if (!voice_available()) { lbl = S(S0163); flags = W_BTN_DISABLED; } /* 无麦 */
+    else if (g_asr_armed)   { lbl = "识别";   flags = W_BTN_PRIMARY; }
+    else if (g_rec)         { lbl = "录音";   flags = W_BTN_PRIMARY; }
+    else                    { lbl = "语音"; }
+    if (app_touch_on(&CHAT_MIC_IME))
+        flags |= W_BTN_PRESSED;
+    w_button(&CHAT_MIC_IME, lbl, flags);
 }
 
 /* 页眉右侧的「思考 ▼/▶」：上屏有思考内容时才画（没有就不画 ——
@@ -4883,6 +5154,67 @@ static bool chat_run_click(void)
     return true;
 }
 
+/* 2026-12-27：下屏页眉的「展开/收起」—— 代码/HTML 卡片默认折叠，
+ * 点它切换当前可见那张（g_code_vis）。和「运行」并排；模态开着时不接客。 */
+static const char *chat_code_btn_label(void)
+{
+    if (g_code_vis < 0 || g_code_vis >= g_count)
+        return "展开";
+    return g_msgs[g_code_vis].code_open ? "收起" : "展开";
+}
+
+static Rect chat_code_btn_rect(void)
+{
+    Rect  rr = { 0, 0, 0, 0, 0 };
+    float tw = (float)text_width(chat_code_btn_label());
+    float rw = tw + 16.0f;
+    float right = (float)(R_BOT_W - W_BOT_MARGIN);
+
+    if (g_run_shown && g_run_path[0]) {
+        rr    = chat_run_btn_rect();
+        right = rr.x - 4.0f;
+    } else if (g_tab == 1) {
+        right = CHAT_BTN_MIC.x - 4.0f;
+    }
+    return (Rect){ right - rw, 3.0f, rw, 19.0f, 0 };
+}
+
+static void chat_code_btn_draw(void)
+{
+    Rect r;
+
+    if (g_code_vis < 0 || g_code_vis >= g_count)
+        return;
+    r = chat_code_btn_rect();
+    w_button(&r, chat_code_btn_label(),
+             W_BTN_SOFT | (app_touch_on(&r) ? W_BTN_PRESSED : 0));
+}
+
+static bool chat_code_click(void)
+{
+    Rect r;
+    int  tx, ty, i;
+
+    if (g_code_vis < 0 || g_code_vis >= g_count)
+        return false;
+    if (g_more_open || g_ask_q[0] || g_ask_opts[0] || dockui_ime_active() ||
+        g_ctx_open)
+        return false;
+    if (!app_touch_down(&tx, &ty))
+        return false;
+    r = chat_code_btn_rect();
+    if (!w_hit(&r, tx, ty))
+        return false;
+
+    i = g_code_vis;
+    g_msgs[i].code_open = !g_msgs[i].code_open;
+    text_changed(i);
+    reanchor();
+    app_note("chat: code toggle #%d open=%d", i, (int)g_msgs[i].code_open);
+    return true;
+}
+
+
 #define MORE_N 4
 
 static const char *more_item(int i)
@@ -5056,6 +5388,13 @@ static void render_bottom(void)
         return;
     }
 
+    /* ★ 2026-12-28：上下文用量弹窗（模态）—— 旧版这一支埋在废弃的输入框
+     *   视图里，弹窗根本画不出来。现在提到最前，选项格也能弹出。 */
+    if (g_ctx_open) {
+        ctx_popup_bottom();
+        return;
+    }
+
     /* AI 在等回答：整屏给提问页（用户要求"下屏自动切到它给的选项页"）。
      *
      * ★ 判据是 `q || opts`，不是只看 opts（2026-12-04 修）：
@@ -5066,20 +5405,22 @@ static void render_bottom(void)
         return;
     }
 
-    /* 拼音键盘展开 → 整屏让给它 */
+    /* 拼音键盘展开 → 整屏让给它（上屏蓝带子上的滑轨仍常驻；下屏补一颗语音钮） */
     if (dockui_ime_active()) {
         dockui_render_ime();
+        chat_ime_voice_btn_draw();
         return;
     }
-    /* ★ 第 0 格现在是「选项」：画四项即时控制 + 滑轨。
+    /* ★ 第 0 格现在是「选项」：画四项即时控制（滑轨已挪到上屏蓝带子）。
      *   这条路必须在"g_tab > 0"之前判，否则 g_tab==0 会掉到下面的
      *   输入框视图去 —— 而输入框视图已经不再承担第 0 格的内容了。 */
     if (g_tab == 0) {
         w_bot_header(S(S0948));      /* 「选项」 */
+        chat_ctx_ring_draw();        /* ★ 2026-12-28：页眉右侧用量环 + 百分比 */
         chat_think_button_draw();    /* 有思考内容时：页眉右侧「思考 ▶/▼」 */
         dockui_render_opt();
-        chat_run_btn_draw();         /* 上屏 HTML 代码框可见时才画（见 chat_run_click） */
-        chat_rail_draw();            /* 滑轨本身最后画，压在最上面 */
+        chat_run_btn_draw();
+        chat_code_btn_draw();         /* 上屏 HTML 代码框可见时才画（见 chat_run_click） */
         return;
     }
 
@@ -5109,7 +5450,7 @@ static void render_bottom(void)
         if (g_tab == 1)
             chat_voice_button_draw();
         chat_run_btn_draw();
-        chat_rail_draw();
+        chat_code_btn_draw();
         chat_footer_hint();
         return;
     }
@@ -5118,7 +5459,7 @@ static void render_bottom(void)
     const float w = (float)W_BOT_USABLE;
     /* 环占着输入区右上角（x281..311），折行宽收到 268 —— 少 32px
      * ≈ 两个全角字，换来环不压字。环不画时（离线演示/豆包）用满宽。 */
-    const float in_w = ctx_ring_visible() ? CHAT_INPUT_W : w;
+    const float in_w = (ctx_ring_visible() && g_live_slot >= 0) ? CHAT_INPUT_W : w;
     const ProviderDef *p = chat_provider();
     /* 内容从 48 起：24..42 那一条是滑轨标签 */
     float y = 48.0f;
@@ -5136,7 +5477,6 @@ static void render_bottom(void)
      * 旧标题 S0158「你要说的」是给整行输入框起的名字，如今这个页眉
      * 已经不只是输入框的标题了。 */
     w_bot_header(S(S0156));
-    chat_rail_draw();
 
     if (g_input[0]) {
         y = w_wrap(x, y, in_w, g_input, w_c(C_SLOT_FG), text_line_h());
@@ -5197,7 +5537,7 @@ static void render_bottom(void)
      * 刷新挂在渲染里做（内部按 150ms 节流，见 ctx_ring_refresh）——
      * 渲染是这个环唯一的心跳；把刷新放到别处，就意味着别处也得记着
      * 调它，而"忘了调"的表现是环停在旧值上—— 看不出来。 */
-    if (ctx_ring_visible()) {
+    if (ctx_ring_visible() && g_live_slot >= 0) {
         ctx_ring_refresh();
         ctx_ring_draw(ctx_ring_pct() / 100.0f);
     }
@@ -5354,8 +5694,36 @@ static void live_pad_keys(u32 down)
     if (g_ctx_open)
         return;                     /* 用量弹窗是模态的，和主循环里一样吞键 */
 
+    /* ★★ 2026-12-27：流式期间 L/R 也要能切滑轨。
+     *
+     *   用户报的 bug 是"L2 肩键移不了顶上的格"。主循环那条已经修了
+     *   （见 chat_handle 里「滑轨的专属入口」），但**请求进行中走的是
+     *   另一条路**：整个主循环被 do_real_send 阻塞，按键只经这里。
+     *   这条函数原来压根不读 L/R —— 于是一边等回复一边想切到项目格看
+     *   任务列表，按肩键毫无反应。而"等回复的几十秒"正是最想切格的时候。
+     *
+     *   ★ 放在这里（IME 分支之前），与 chat_handle 保持同一优先级：
+     *     两处必须一致，否则"流式期间能切、流式结束反而不能切"这种
+     *     反差比两边都不能切更难理解。 */
+    if (down & (KEY_L | KEY_R)) {
+        int prev = g_tab;
+
+        g_tab = (down & KEY_L)
+              ? (g_tab + CHAT_RAIL_N - 1) % CHAT_RAIL_N
+              : (g_tab + 1) % CHAT_RAIL_N;
+        chat_tab_after(prev);
+        app_note("chat: rail(%s) -> %d (live)",
+                 (down & KEY_L) ? "L" : "R", g_tab);
+        live_flush();
+        return;
+    }
+
     /* ★ 2026-12-20：请求进行中也能点下屏「运行」（上屏代码框还看得见它） */
     if (chat_run_click()) {
+        live_flush();
+        return;
+    }
+    if (chat_code_click()) {
         live_flush();
         return;
     }
@@ -5367,7 +5735,10 @@ static void live_pad_keys(u32 down)
         bool ch = false;
 
         if (app_touch_down(&tx, &ty)) {
-            dockui_ime_touch(tx, ty);
+            if (w_hit(&CHAT_MIC_IME, tx, ty))
+                chat_mic_tap();
+            else
+                dockui_ime_touch(tx, ty);
             ch = true;
         } else if (down & PAD) {
             dockui_ime_keys(down);
@@ -5410,21 +5781,10 @@ static void live_pad_keys(u32 down)
         return;
     }
 
-    if (down & KEY_DLEFT) {
-        int prev = g_tab;
-
-        g_tab = (g_tab + CHAT_RAIL_N - 1) % CHAT_RAIL_N;
-        chat_tab_after(prev);
-        app_note("chat: dpad(L) -> %d (live)", g_tab);
-        changed = true;
-    } else if (down & KEY_DRIGHT) {
-        int prev = g_tab;
-
-        g_tab = (g_tab + 1) % CHAT_RAIL_N;
-        chat_tab_after(prev);
-        app_note("chat: dpad(R) -> %d (live)", g_tab);
-        changed = true;
-    } else if (down & (KEY_DUP | KEY_DDOWN)) {
+    if (down & (KEY_DLEFT | KEY_DRIGHT | KEY_DUP | KEY_DDOWN)) {
+        /* 十字键不左右切格（与主循环 chat_handle 一致），只交给当前格内部处理 */
+        if (down & (KEY_DLEFT | KEY_DRIGHT))
+            app_note("chat: dpad(L/R) local, tab=%d (live)", g_tab);
         if (g_tab == 0)
             dockui_keys_opt(down);
         else
@@ -5564,6 +5924,8 @@ static void chat_handle(u32 down, u32 held)
     /* ★ 2026-12-20：下屏页眉的「运行」按钮（上屏有 HTML 代码框且滚到可见时才有） */
     if (chat_run_click())
         return;
+    if (chat_code_click())
+        return;
 
     /* ★ AI 在等回答：这一屏只认提问页，别的键一律不理。
      * 不接管的话，用户按 A 会"切到某一格"、按 B 会直接退屏 ——
@@ -5639,6 +6001,31 @@ static void chat_handle(u32 down, u32 held)
         return;
     }
 
+    /* ★ 2026-12-28：上下文用量弹窗（模态）提到最前 —— 原来排在面板分支
+     *   之后，选项格/面板格都先 return，弹窗开着时按键触摸全落到别处。 */
+    if (g_ctx_open) {
+        int mx, my;
+
+        if (app_touch_down(&mx, &my)) {
+            if (w_hit(&CTX_POP_BTN, mx, my)) {
+                g_ctx_open = false;
+                return;
+            }
+            if (w_hit(&CTX_CMP_BTN, mx, my)) {
+                int n = ctx_compress();
+
+                app_status_set(S(S1028), n);
+                return;             /* 留在弹窗：能立刻看到百分比降下来 */
+            }
+            return;                 /* 弹窗是模态的，点到别处也吞掉 */
+        }
+        if (down & KEY_B) {
+            g_ctx_open = false;
+            return;
+        }
+        return;                     /* 其余全吞 */
+    }
+
     /* ★★ 2026-10-23 真机反馈：「只要选进去，就按 B 退不回主页面」。
      *
      *   查下来 B 在这条链上有三个吃法，用户得按 2~3 次才出得去：
@@ -5661,12 +6048,42 @@ static void chat_handle(u32 down, u32 held)
             app_status_set(S(S0142));
             return;
         }
+        /* ★★ 2026-12-27 用户报的 bug：「我按进入输入法，我按 B 键退出，
+         *   就直接退到主页面了，那这很影响操作。」
+         *
+         *   根因是这一支把**两件事合并成了一个动作**：收起键盘之后
+         *   没有 return，继续往下落到 `app_pop()` —— 于是"收键盘"
+         *   和"离开对话屏"是同一件事。用户按 B 想收键盘，屏幕却直接
+         *   跳回主界面，而且**已经聊的内容看着像被丢了**（其实没丢，
+         *   但那个视觉冲击就是"我退出了"）。
+         *
+         *   B 的语义应当是**一层一层退**，每按一次退一层：
+         *     思考浮层 → 输入法/键盘格 → 本屏
+         *   这是掌机上所有系统的共同预期（关闭最上面的东西）。
+         *
+         *   保留原来的"有字先清"：敲错拼音时最想按 B，直接退屏会丢掉
+         *   整句话。清完再按一次才收键盘，最多三次就能退出这一屏。
+         *   代价是"想退屏得按三下"，但那三下每一次都有看得见的变化，
+         *   而原来那一下的变化是"跳回主界面" —— 那不是变化，是事故。 */
         if (dockui_ime_active()) {
             if (ime_input()[0]) {
                 ime_reset();            /* 敲错了：先清，不退 */
                 return;
             }
-            dockui_ime_close();         /* 键盘空着：收起并继续往下走 */
+            dockui_ime_close();         /* 键盘空着：只收起键盘，留在本屏 */
+            /* 键盘格（g_tab==1）的展开状态就是"输入法开着"本身，
+             * 收起键盘后这一格已经空了 —— 顺带退回「选项」格，
+             * 与 live_pad_keys 里那条 `!dockui_ime_active() && g_tab==1`
+             * 保持一致（否则下屏会停在一张空白的键盘页上）。 */
+            if (g_tab == 1) {
+                int prev = g_tab;
+
+                g_tab = 0;
+                chat_tab_after(prev);
+            }
+            app_status_set(S(S1059));
+            app_note("chat: B -> ime closed (stay on screen)");
+            return;
         }
         /* 录音中离开要收尾，否则采样会一路涨到 5 秒上限 */
         if (g_rec || g_asr_armed) {
@@ -5685,6 +6102,12 @@ static void chat_handle(u32 down, u32 held)
      *   在键盘格按 X 什么也不发生，紧接着的 A 反而被面板当成"发送"。
      *   它做的是"对着整段对话"的事，跟当前在哪个格无关，所以提到这里。 */
     if (down & KEY_X) {
+        /* 项目格的页脚写的就是「X 换模型」：在「项目」格把 X 还给项目面板
+         * （切下一个可用 API，含已登录豆包），不再弹整段对话的消息菜单。 */
+        if (g_tab == 2 && !dockui_ime_active() && !g_more_open && !g_ctx_open) {
+            dockui_keys(g_tab - 1, down);
+            return;
+        }
         /* ★★ 2026-12-06：上一条发送**失败了**，X 就直接重发，不弹菜单。
          *
          *   用户的原话：「还要给用户一个重新发送的机会。比如他编辑了
@@ -5727,31 +6150,10 @@ static void chat_handle(u32 down, u32 held)
         app_note("chat: more menu open");
         return;
     }
-    /* 滑轨常驻，**最先判**：它是这一屏的"底盘"，
-     * 排在输入逻辑后面的话，点滑轨会先被输入区吃掉。
-     *
-     * ★ 但弹窗开着时必须让位：上下文环的弹窗是**模态**的
-     *   （见 g_ctx_open 的注释），这一屏整块归它。
-     *   不加 !g_ctx_open 的话，弹窗期间点滑轨会切走面板 ——
-     *   而屏幕上还盖着弹窗，用户会以为"点哪都没反应，然后莫名换了页面"。 */
-    if (!g_ctx_open) {
-        int tx, ty;
-        if (app_touch_down(&tx, &ty)) {
-            for (int i = 0; i < CHAT_RAIL_N; ++i) {
-                Rect r = chat_rail_rect(i);
-                if (w_hit(&r, tx, ty)) {
-                    if (i != g_tab) {
-                        int prev = g_tab;
-
-                        g_tab = i;
-                        chat_tab_after(prev);   /* 刷新任务/文件；切到「浏览」自动开最新 HTML */
-                        app_note("chat: rail -> %d", i);
-                    }
-                    return;
-                }
-            }
-        }
-    }
+    /* 滑轨已挪到**上屏蓝带子**（2026-12-27 用户要求）：
+     * 上屏没有触摸屏，滑轨只由 L/R 肩键切换（见下方 L/R 专属入口）。
+     * 原来下屏 y=24..42 的滑轨触摸热区必须删掉 —— 不删的话，手指点下屏
+     * 顶部页眉/内容框（y<42）会被误算成"点滑轨切格"。 */
 
     /* ★★ 2026-10-23 真机反馈：「对话的那个 ZL 没反应」。
      *
@@ -5908,22 +6310,98 @@ static void chat_handle(u32 down, u32 held)
     if (g_tab == 1)
         dockui_ime_bind(g_input, CHAT_TEXT);
 
+    /* 新建任务起名（自绘编辑）：SELECT 或点「收起」= 确认建项并进选 API 页，B = 取消。
+     * 放在 L/R 切格与全局 X 菜单之前，避免起名途中被切格/菜单抢走键盘。 */
+    if (dockui_task_naming_active()) {
+        int tx, ty;
+        if (down & KEY_SELECT) {
+            dockui_task_naming_finish(true);
+        } else if (down & KEY_B) {
+            dockui_task_naming_finish(false);
+        } else if (app_touch_down(&tx, &ty)) {
+            dockui_ime_touch(tx, ty);
+            if (!dockui_edit_active())
+                dockui_task_naming_finish(true);
+        } else if (down) {
+            dockui_ime_keys(down);
+        }
+        return;
+    }
+
+    /* ★★ 2026-12-27 用户报的 bug：「我说 L2 两个按键可以在顶上移动顶上那个
+     *   选项键盘项目文件，然后结果移不了。」
+     *
+     *   根因：L/R 的处理写在函数**很靠后**的位置（原来在 KEY_SELECT 之后），
+     *   而这条屏上有两道"先 return"的闸挡在它前面：
+     *     ① `if (g_tab > 0) { ...; return; }` 面板分支；
+     *     ② `if (dockui_ime_active()) { ...; return; }` 输入法分支。
+     *   于是"L2 肩键切格"只在第 0 格、且键盘没展开时有效 ——
+     *   进了键盘格（IME 一定开着）就再也不动，正是用户报的现象。
+     *
+     *   这是 2026-12-04 X 键那个坑的**第三次复现**（同一个形状：
+     *   `if (...) { ...; return; }` 把后面所有键吃掉）。所以这次不搬顺序，
+     *   而是把 L/R 提到这两道闸**之前** —— 滑轨是这一屏的"底盘"，
+     *   任何格子、任何状态都该能切走。
+     *
+     *   ★ 为什么敢抢在 IME 之前：面板里 L/R 只在**输入法候选页**绑着
+     *     "翻页"（sc_dock.c 的 dockui_ime_keys），而候选翻页真正的键是
+     *     ↑↓ / ←→（用户习惯），L/R 只是额外的便利。用明确要的
+     *     "肩键切格"换掉一个便利绑定是划算的 —— 何况切格之后
+     *     ↑↓ 照样能翻候选。
+     *
+     *   唯一的让位项：项目格的"挑模型"模态（dockui_wants_lr）里
+     *   ←/→ 是"换一家的下一把"。那里让的是**十字键**，不是 L/R。 */
+    if (down & (KEY_L | KEY_R)) {
+        int prev = g_tab;
+
+        g_tab = (down & KEY_L)
+              ? (g_tab + CHAT_RAIL_N - 1) % CHAT_RAIL_N
+              : (g_tab + 1) % CHAT_RAIL_N;
+        chat_tab_after(prev);
+        app_note("chat: rail(%s) -> %d", (down & KEY_L) ? "L" : "R", g_tab);
+        return;
+    }
+
     /* 拼音键盘展开时，一切按键归它 */
     if (dockui_ime_active()) {
         int tx, ty;
-        if (app_touch_down(&tx, &ty))
+        if (app_touch_down(&tx, &ty)) {
+            if (w_hit(&CHAT_MIC_IME, tx, ty)) {
+                chat_mic_tap();
+                return;
+            }
             dockui_ime_touch(tx, ty);
-        else
+            /* ★ 2026-12-27：记一笔"这次触摸之后输入框里有多少字节"。
+             * 没有这条时，"点了 8 次只进去 3 个字"和"点都点不动"在
+             * status 里长得一模一样 —— 前者是灵敏度问题，后者是链路断了。
+             * 它也让 IME 触摸第一次可以被自动化验收量化（数 note 条数
+             * 对比实际字节数）。 */
+            app_note("ime: touch %d,%d -> in=%d pin=%d",
+                     tx, ty, (int)strlen(g_input), (int)strlen(ime_input()));
+        } else {
             dockui_ime_keys(down);
+        }
 
         /* ★ 2026-12-26：底栏「输入法」切到系统输入法 → 收起自绘键盘，弹系统 swkbd。
          *   系统键盘自己接管下屏（模拟器里是 Qt 窗口），我们的内容框管不了它，
          *   所以这里只能让位；返回值仍写进 g_input（open_keyboard 自己处理）。 */
         if (dockui_ime_take_sysreq()) {
+            /* ★ 2026-12-27：从系统键盘返回必须回到**原来的输入页面**
+             * （留在「键盘」格并重新展开输入法），不能退回「选项」格。
+             * 原来的写法 `if (g_tab == 1) g_tab = 0;` 就是退回选项格的元凶。 */
+            int prev_tab = g_tab;
+            int prev_mode = dockui_ime_mode_now();
             dockui_ime_close();
             dockui_ime_bind(NULL, 0);
-            if (g_tab == 1) g_tab = 0;  /* 键盘收起 → 回「选项」格 */
             open_keyboard();
+            if (prev_tab == 1) {
+                g_tab = 1;
+                dockui_ime_bind(g_input, CHAT_TEXT);
+                dockui_ime_open_mode(prev_mode);  /* 只清拼音串，不动刚写回的 g_input */
+                dockui_ime_allow_send(true);
+            }
+            app_note("chat: syskbd back -> tab=%d ime=%d in=%d",
+                     g_tab, (int)dockui_ime_active(), (int)strlen(g_input));
             return;
         }
 
@@ -5969,29 +6447,19 @@ static void chat_handle(u32 down, u32 held)
                 think_toggle_latest();
                 return;
             }
+            /* ★ 2026-12-28：页眉右侧用量环（环 + 百分比整块可点） */
+            if (ctx_ring_visible() && g_live_slot >= 0 && !g_rec && !g_asr_armed &&
+                w_hit(&CTX_RING_HIT, tx, ty)) {
+                g_ctx_open = true;
+                return;
+            }
             dockui_touch_opt(tx, ty);
             return;
         }
-        /* ★★ **LEFT/RIGHT 不能交给 dockui_keys_opt**（2026-10-24 修）。
-         *
-         *   dockui_keys_opt 里 LEFT/RIGHT 的语义是"把当前行的值减/加一档"，
-         *   而用户定的分工是"左右切滑轨那五格"（见下方 KEY_LEFT/KEY_RIGHT
-         *   那段的注释）。这两件事撞在一起时，**后者必须赢** ——
-         *   因为紧接着的 return 挡在切格代码前面：左右被吃掉，人却看到
-         *   画面变了（某一行的值少了一档），看着像"切了格"，其实一直
-         *   停在第 0 格。
-         *
-         *   这个坑的代价在验收里非常具体：趟 7 的"←→ 切格"判据**假通过**
-         *   ——它只比对"底屏变了"，而改值也会让底屏变。于是一路绿灯，
-         *   直到有人去量"页脚为什么从不轮播"才发现人根本没离开过第 0 格。
-         *
-         *   顺带把文案也说通了：这一格自己的页脚 S0963 写的就是
-         *   「[←→] 切格  [↑↓] 选行  [A] 动作  [B] 返回」——
-         *   屏上说的和按键做的本来就该是同一件事。
-         *
-         *   A 仍归选项面板（"动作"= 把这一行的值换下一档）。
-         *   UP/DOWN 也仍归它（选行）。 */
-        if (down & (KEY_DUP | KEY_DDOWN)) {
+        /* 十字键四向都归选项面板（上下选行、左右改当前行的值），不再切滑轨。 */
+        if (down & (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT)) {
+            if (down & (KEY_DLEFT | KEY_DRIGHT))
+                app_note("chat: dpad(L/R) local, tab=%d", g_tab);
             dockui_keys_opt(down);
             return;
         }
@@ -6009,20 +6477,7 @@ static void chat_handle(u32 down, u32 held)
              *   先判它，再交给面板 —— 它是**画在页眉上**的，而页眉
              *   不属于面板内容区，dockui_touch 不会认它。 */
             if (g_tab == 1 && w_hit(&CHAT_BTN_MIC, tx, ty)) {
-                /* ★ 识别还没回来时不许开新录音（2026-12-04）。
-                 *   语音线程正读着 g_out 这块缓冲往上送，这时 voice_start()
-                 *   把它清零重填，送上去的就是**半句旧 + 半句新**。
-                 *   用户看到的现象是"识别出来的话跟我要说的不一样"，
-                 *   而且完全没有规律 —— 这是最难查的一种。
-                 *   ZL 那条路一直有这道闸，这条漏了。 */
-                if (!g_rec && asr_pending()) {
-                    app_status_set(S(S0107));
-                    vlog("mic tap ignored: asr busy");
-                    return;
-                }
-                vlog("mic tap rec=%d", g_rec ? 1 : 0);
-                if (g_rec) { g_touch_arm = false; voice_finish(); }
-                else       { voice_begin(); g_touch_arm = true; }
+                chat_mic_tap();
                 return;
             }
             dockui_touch(g_tab - 1, tx, ty);
@@ -6036,17 +6491,8 @@ static void chat_handle(u32 down, u32 held)
         /* ★ B 不再在这里处理 —— 它已经在 chat_handle 开头统一退屏。
          *   原先这里 `g_tab = 0; return;` 只收起面板不退屏，
          *   是"按 B 出不去"的第二个原因。 */
-        /* ★★ ←/→ 不交给面板（2026-10-24 修）：它们是"切滑轨那五格"。
-         *
-         *   这条 return 原先挡在切格代码前面，于是**进了键盘格就再也
-         *   按不回来** —— 左右被面板吃掉，屏幕没有任何反应（面板里
-         *   本来就不用左右）。表现是"十字键只能往一个方向走"，
-         *   而第 0 格那边（见上）同样吞左右，两头一堵，人就锁在原地。
-         *
-         *   唯一的例外是项目页的"挑模型"子状态（g_pick >= 0）：
-         *   那里 ←/→ 是"换一家的下一把"，是个模态。这时候让位给切格，
-         *   挑到一半的界面会直接消失，用户会以为自己点错了什么。
-         *   所以用 dockui_wants_lr() 问一句，而不是在这里猜。 */
+        /* 十字键四向（含 ←/→）全部交给当前面板内部处理，不用于切滑轨；
+         * 切滑轨只走肩键 L/R。 */
         /* ★ SELECT 在**任何格子**都换短语（见 chat_fill_phrase 的注释）。
          *   必须问一句面板要不要它：项目格的 SELECT 是"删掉这个任务"，
          *   抢过来就会变成"想删任务却把输入框填满了"，而且删不掉。 */
@@ -6054,7 +6500,9 @@ static void chat_handle(u32 down, u32 held)
             chat_fill_phrase();
             return;
         }
-        if (!(down & (KEY_DLEFT | KEY_DRIGHT)) || dockui_wants_lr()) {
+        {
+            if (down & (KEY_DLEFT | KEY_DRIGHT))
+                app_note("chat: dpad(L/R) local, tab=%d", g_tab);
             dockui_keys(g_tab - 1, down);
             /* ★ 面板可能登记了"发送"（键盘格按 Y / 点「送到对话」）。
              *   必须在这一帧就取走并发出去：面板自己不知道怎么发 ——
@@ -6107,36 +6555,14 @@ static void chat_handle(u32 down, u32 held)
      * 盖着屏、用户看不见按钮上那个计时。所以环在录着的时候
      * **不接客**（下方触摸分支的条件）—— 从源头去掉这个组合，
      * 比在模态里给语音开特例简单。 */
-    if (g_ctx_open) {
-        int mx, my;
-
-        if (app_touch_down(&mx, &my)) {
-            if (w_hit(&CTX_POP_BTN, mx, my)) {
-                g_ctx_open = false;
-                return;
-            }
-            if (w_hit(&CTX_CMP_BTN, mx, my)) {
-                int n = ctx_compress();
-
-                app_status_set(S(S1028), n);
-                return;             /* 留在弹窗：用户能立刻看到百分比降下来 */
-            }
-            return;                 /* 弹窗是模态的，点到别处也吞掉 */
-        }
-        if (down & KEY_B) {
-            g_ctx_open = false;
-            return;
-        }
-        return;                     /* 其余全吞 */
-    }
-
     /* 触摸：模拟器里鼠标点底屏 = 触摸，真机手指同理。
      * 触摸只有按下沿那一帧，先查它，再看按键。 */
     int tx, ty;
     if (app_touch_down(&tx, &ty)) {
         /* 环：点它开用量弹窗。录着的时候不接客（见上方模态注释：
          * 弹窗会吞掉停录的那一下，而录音被盖着看不见）。 */
-        if (!g_rec && !g_asr_armed && w_hit(&CTX_RING_HIT, tx, ty)) {
+        if (ctx_ring_visible() && g_live_slot >= 0 && !g_rec && !g_asr_armed &&
+            w_hit(&CTX_RING_HIT, tx, ty)) {
             g_ctx_open = true;
             return;
         }
@@ -6178,33 +6604,17 @@ static void chat_handle(u32 down, u32 held)
         chat_fill_phrase();
         return;
     }
-    /* ★★ 2026-10-23 用户要求：「上面那个滑轨改成 L2 键，可以移动，移动光标」。
+    /* ★★ 2026-12-27：L / R 切滑轨的处理**已经搬到函数前面**了
+     *   （见「滑轨的专属入口」那段）。原来它就写在这里，而上面
+     *   `if (g_tab > 0) { ...; return; }` 会把这张屏任何一格的按键
+     *   先吞掉 —— 于是"L2 肩键切格"只在第 0 格有效，进了任何一格
+     *   就再也不动（用户报的 bug）。搬走而不是复制，避免两处各有一份
+     *   环形移动逻辑、以后只改一处。
      *
-     *   也就是 L / R 两个肩键用来**切滑轨那五格**（选项/键盘/项目/文件/浏览），
-     *   不必再伸手指去点屏幕。
-     *
-     *   代价：这两个键原来绑着「R = 改当前短语」「L = 导出全部对话」。
-     *   **功能没删，只是暂时没有快捷键入口**（函数都还在，见下方注释）。
-     *   下一轮要补的话，最合适的位置是「更多」菜单里加两项 ——
-     *   它们是低频动作，不该占着最顺手的肩键。
-     *
-     *   注意用 g_tab 的**环形**移动：滑轨是 5 格，从第 0 格按 L 要绕到第 4 格。 */
-    if (down & KEY_L) {
-        int prev = g_tab;
-
-        g_tab = (g_tab + CHAT_RAIL_N - 1) % CHAT_RAIL_N;
-        chat_tab_after(prev);
-        app_note("chat: rail(L) -> %d", g_tab);
-        return;
-    }
-    if (down & KEY_R) {
-        int prev = g_tab;
-
-        g_tab = (g_tab + 1) % CHAT_RAIL_N;
-        chat_tab_after(prev);
-        app_note("chat: rail(R) -> %d", g_tab);
-        return;
-    }
+     *   代价（沿用原来的说明）：这两个键原来绑着「R = 改当前短语」
+     *   「L = 导出全部对话」。**功能没删，只是暂时没有快捷键入口**
+     *   （函数都还在）。下一轮要补的话，最合适的位置是「更多」菜单 ——
+     *   它们是低频动作，不该占着最顺手的肩键。 */
     if (down & KEY_Y) {
         /* ★ 同「键盘」格：走我们自己的输入法（系统键盘没有中文拼音页） */
         chat_ime_enter();
@@ -6224,44 +6634,19 @@ static void chat_handle(u32 down, u32 held)
         do_send();
         return;
     }
-    /* ★★ 2026-10-23 用户定的分工：「十字键控制下屏内容，摇杆上下控制上屏文字」。
+    /* ★★ 2026-12-27 用户重新定键位：「十字键不能切换左右」。
      *
-     *   **左/右** = 切下屏滑轨（5 格环形）。原来这两个键是"翻哪一条的思考"，
-     *   现在整条滑轨都交给十字键，L/R 就能还回它们原本抢走的那两个活
-     *   （改短语 / 导出对话，见 BACKLOG）。
-     *
-     *   **上/下** = 下屏当前格里的行光标。第 0 格（选项）已有自己的
-     *   dockui_keys_opt；面板格交给 dockui_keys 的 KEY_UP/DOWN 分支 ——
-     *   它跟触摸点行是**同一份** g_sel，所以"推十字键"和"点屏幕"永远一致。
-     *
-     *   ⚠️ 上屏滚动的快捷键**删掉**了：现在只有摇杆能滚（见 chat_stick_scroll）。
-     *      留着快捷键的话，同一件事有两个入口，而用户刚被要求"分工"，
-     *      再留一条暗路就等于没分工。
+     *   十字键四向**全部只操作当前格子的内部内容**（选行、调当前项的值、
+     *   项目格挑模型弹窗里换模型等），一律不切滑轨格子；
+     *   切滑轨只走肩键 L/R（见上方 L/R 专属入口）。
+     *   分工恢复成：十字键 = 下屏当前格内部，L/R = 顶上滑轨，摇杆 = 上屏对话。
      */
-    if (down & KEY_DLEFT) {
-        int prev = g_tab;
-
-        g_tab = (g_tab + CHAT_RAIL_N - 1) % CHAT_RAIL_N;
-        chat_tab_after(prev);       /* 与 L 键那条路一致：刷新面板；「浏览」自动开 HTML */
-        /* 记一行：验收要能证明"十字键真的切了格"。
-         * 只看底屏变了是不够的 —— 在第 0 格里改某一行的值，底屏也会变，
-         * 而人还停在第 0 格（2026-10-24 趟 7 就是这样假通过的）。 */
-        app_note("chat: dpad(L) -> %d", g_tab);
-        return;
-    }
-    if (down & KEY_DRIGHT) {
-        int prev = g_tab;
-
-        g_tab = (g_tab + 1) % CHAT_RAIL_N;
-        chat_tab_after(prev);
-        app_note("chat: dpad(R) -> %d", g_tab);
-        return;
-    }
-    /* 上下交给下屏的当前格。第 0 格与面板格各有各的处理，这里统一转交 ——
-     * 好处是"十字键改的是下屏"这件事只有这一处，不会再有人另开一条链。 */
-    if (down & (KEY_DUP | KEY_DDOWN)) {
+    if (down & (KEY_DLEFT | KEY_DRIGHT | KEY_DUP | KEY_DDOWN)) {
+        if (down & (KEY_DLEFT | KEY_DRIGHT))
+            app_note("chat: dpad(L/R) local, tab=%d", g_tab);
         if (g_think_open >= 0) {
-            think_view_scroll((down & KEY_DDOWN) ? +1 : -1);   /* 浮层开着：滚浮层 */
+            if (down & (KEY_DUP | KEY_DDOWN))
+                think_view_scroll((down & KEY_DDOWN) ? +1 : -1);
             return;
         }
         if (g_tab == 0)

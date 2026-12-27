@@ -51,6 +51,7 @@
 #include "provider.h"
 #include "actions.h"
 #include "keystore.h"
+#include "doubao.h"
 #include "actfile.h"
 
 /* ------------------------------------------------------------------ 布局 */
@@ -682,8 +683,21 @@ static void cycle_project_provider(int i)
  *   Key 由 keystore 的"激活条目"统一提供 —— 只要那家的 Key 还在，任务就能用。
  * ----------------------------------------------------------------------- */
 
-/* 已添加的 API 条目数（只数"真的有 Key"的 —— 空 Key 条目是废条目）。 */
-static int api_ready_count(void)
+/* 豆包走扫码 Cookie 登录态、不在 keystore 里，凭据判据与服务目录 prov_ready() 一致。 */
+static bool doubao_ready(void)
+{
+    return db_load_cookie() && db_has_cookie();
+}
+
+/* 豆包不在 keystore，用一条固定的合成 KeyEntry 表达（name 仅作日志/显示标签） */
+static const KeyEntry g_doubao_entry = {
+    "豆包(登录)", "doubao", "doubao", ""
+};
+
+/* 可用条目 = keystore 里有 Key 的条目 + 已登录的豆包。
+ * 2026-12-27 起与 SCREEN_PICKAPI 共用这一份（dockui_api_ready_*），
+ * 不再各写一份导致"那边选得到、这边说没配"。 */
+int dockui_api_ready_count(void)
 {
     int n = 0;
     for (int i = 0; i < keystore_count(); ++i) {
@@ -691,11 +705,12 @@ static int api_ready_count(void)
         if (e && e->key[0])
             ++n;
     }
+    if (doubao_ready())
+        ++n;
     return n;
 }
 
-/* 第 k 个"可用"条目（k 是 0..api_ready_count()-1）。没有返回 NULL。 */
-static const KeyEntry *api_ready_at(int k)
+const KeyEntry *dockui_api_ready_at(int k)
 {
     for (int i = 0; i < keystore_count(); ++i) {
         const KeyEntry *e = keystore_at(i);
@@ -705,6 +720,8 @@ static const KeyEntry *api_ready_at(int k)
             --k;
         }
     }
+    if (k == 0 && doubao_ready())
+        return &g_doubao_entry;
     return NULL;
 }
 
@@ -721,7 +738,10 @@ static void task_set_api(int proj_idx, const KeyEntry *e)
         return;
 
     projects_set_ai(proj_idx, e->provider, e->model[0] ? e->model : "");
-    keystore_set_active(e->name);
+    if (provider_find(e->provider)->fmt == PROVIDER_FMT_DOUBAO)
+        keystore_clear_active();   /* 豆包无 Key 条目：清掉别家激活，免得盖掉项目选择 */
+    else
+        keystore_set_active(e->name);
 
     if (proj_idx == projects_active())
         apply_project(proj_idx);
@@ -737,7 +757,7 @@ static void task_set_api(int proj_idx, const KeyEntry *e)
 static void cycle_task_api(int proj_idx, int delta)
 {
     const Project *p = projects_at(proj_idx);
-    int n = api_ready_count();
+    int n = dockui_api_ready_count();
     int cur = -1;
 
     if (!p)
@@ -752,7 +772,7 @@ static void cycle_task_api(int proj_idx, int delta)
     /* 找当前条目：provider 和 model 都对得上才算（同 provider 可以有
      * 多条不同模型的条目，比如 deepseek-chat 和 deepseek-reasoner）。 */
     for (int k = 0; k < n; ++k) {
-        const KeyEntry *e = api_ready_at(k);
+        const KeyEntry *e = dockui_api_ready_at(k);
         if (e && strcmp(e->provider, p->provider) == 0 &&
             strcmp(e->model, p->model) == 0) {
             cur = k;
@@ -765,7 +785,7 @@ static void cycle_task_api(int proj_idx, int delta)
         cur = (delta > 0) ? -1 : 0;
 
     cur = (cur + delta + n * 2) % n;
-    task_set_api(proj_idx, api_ready_at(cur));
+    task_set_api(proj_idx, dockui_api_ready_at(cur));
 }
 
 /* 改任务名。名字只是标签，不影响请求 —— 但它是**找回自己那件事**的唯一线索，
@@ -824,7 +844,7 @@ int dockui_pick_target(void)
  * 返回 false = 没在挑 / 下标越界，调用方据此决定要不要提示。 */
 bool dockui_pick_apply(int k)
 {
-    const KeyEntry *e = api_ready_at(k);
+    const KeyEntry *e = dockui_api_ready_at(k);
     Project *p;
 
     if (g_pick < 0 || !e)
@@ -851,20 +871,48 @@ void dockui_pick_cancel(void)
 /* 新建任务：名字 + 默认绑定"当前正在用的那条 API"。
  * ★ 为什么默认绑当前 API：用户新建任务时多半想"还是用这套 API，只是换个用途"。
  *   一上来就让他再选一次模型是多余的动作，之后按 X 就能换。 */
+static bool   g_task_naming; /* 当前字段编辑是「新建任务起名」 */
+static char g_newtask_buf[PROJ_NAME_MAX + 1];
+
 static void new_task(void)
 {
-    AppConfig *c = app_cfg();
-    char name[PROJ_NAME_MAX + 1];
-    int  i;
-
     if (projects_count() >= PROJ_MAX) {
         app_status_set("最多 %d 个任务，先删一个", PROJ_MAX);
         return;
     }
 
-    snprintf(name, sizeof name, "任务%d", projects_count() + 1);
-    if (!ui_input_text("新任务名字", name, PROJ_NAME_MAX - 1, name, sizeof name)) {
+    /* ★ 2026-12-27：起名改用应用内自绘键盘（与 Key/模型编辑同一套），
+     *   不再弹系统 swkbd 打断节奏；模拟器里也能自动化走完整「新建→选 API」。 */
+    snprintf(g_newtask_buf, sizeof g_newtask_buf, "任务%d", projects_count() + 1);
+    g_task_naming = true;
+    if (!dockui_edit_open(g_newtask_buf, sizeof g_newtask_buf, "新任务名字")) {
+        g_task_naming = false;
+        app_status_set("编辑器打开失败");
+        return;
+    }
+    app_note("dock: new task naming open");
+}
+
+bool dockui_task_naming_active(void)
+{
+    return g_task_naming && dockui_edit_active();
+}
+
+void dockui_task_naming_finish(bool apply)
+{
+    AppConfig *c = app_cfg();
+    char name[PROJ_NAME_MAX + 1];
+    int  i;
+
+    if (!g_task_naming)
+        return;
+    snprintf(name, sizeof name, "%s", g_newtask_buf);
+    g_task_naming = false;
+    dockui_edit_close();
+
+    if (!apply) {
         app_status_set("已取消");
+        app_note("dock: new task naming cancel");
         return;
     }
     if (!name[0]) {
@@ -892,7 +940,7 @@ static void new_task(void)
      *   改成**跳转到一个真正的列表页**（SCREEN_PICKAPI），一次看全。
      *
      *   一个都没有时不跳（跳过去也是空页），只提示去配。 */
-    if (api_ready_count() > 0) {
+    if (dockui_api_ready_count() > 0) {
         g_pick = i;
         app_push(SCREEN_PICKAPI);
     } else {
@@ -1099,12 +1147,15 @@ static Rect ime_cand_rect(int i)
  *     !g_ime_sendable（改字段的键盘）时它是「收起」。 */
 static Rect ime_act_rect(int i)
 {
-    static const float xs[5] = { 10.0f, 104.0f, 150.0f, 196.0f, 244.0f };
-    static const float ws[5] = { 90.0f,  42.0f,  42.0f,  42.0f,  66.0f };
+    /* ★ 2026-12-27 用户改版：删掉「上屏」（废弃入口），把省下的宽度给「空格」。
+     * 现在四格：0 输入法三态切换(86)  1 大空格(106)  2 删除(44)  3 发送/收起(52，加高) */
+    static const float xs[4] = { 10.0f, 100.0f, 210.0f, 258.0f };
+    static const float ws[4] = { 86.0f, 106.0f,  44.0f,  52.0f };
     Rect r;
+    if (i > 3) i = 3;
     r.x = xs[i];
     r.w = ws[i];
-    if (i == 4) { r.y = 184.0f; r.h = 54.0f; }
+    if (i == 3) { r.y = 184.0f; r.h = 54.0f; }
     else        { r.y = 192.0f; r.h = 34.0f; }
     return r;
 }
@@ -1116,6 +1167,129 @@ static Rect ime_sym_rect(void)
     return (Rect){ 10.0f, 124.0f, 42.0f, 26.0f, 0 };
 }
 
+/* ★★ 2026-12-27：实体键「键盘焦点」模型 —— 修用户报的"打字极其不灵敏"。
+ *
+ *   用户原话：「打字，就是那个输入法，反应极其不灵敏。」
+ *
+ *   查下来**不是触摸丢字**（IM2 趟实测：连点 10 次字母键，10 次全处理、
+ *   输入框字节 1→10 严格递增）。真正的问题是**十字键/A/Y 根本打不了字**：
+ *     · 十字键被绑成"移动文本光标"（只动光标，不产生任何字母）；
+ *     · A 键只在中文模式上屏首选候选，**英文模式按 A 什么都不做**；
+ *     · Y 键在对话页 = **直接发送**（于是用户按十字键想选字母、按 A 没反应、
+ *       按 Y 结果把半句话发出去了 —— 在操作上这就是"失灵"）。
+ *
+ *   3DS 用户的肌肉记忆是系统键盘那套：**十字键在键位网格上选键、A 确认**。
+ *   现在照这个做：
+ *     · 焦点是一个 `(kr, kc)` 网格坐标：
+ *         kr = -1 → 候选行（仅当有候选时存在），kc = 0..4 第几个候选；
+ *         kr = 0..3 → 字母/符号/数字四行；第 2 行多出的第 0 列是「123/abc」符号页键
+ *                     （kc=0 指向它，kc=1.. 才是该行第 0.. 个字母）；
+ *         kr = 4 → 底栏五个动作键（输入法切换/空格/删除/上屏/发送），kc = 0..4。
+ *     · A 键 = **直接调用 dockui_ime_touch(该键中心的坐标)** ——
+ *       不另写一套"按位置执行"的分支，而是复用触摸那条唯一实现。
+ *       这样实体键和手指点出来的行为**结构性相同**，不可能走偏
+ *       （以后改输入逻辑只改 touch 一处，两边一起变）。
+ *
+ *   文本光标（g_cur）不再由十字键控制 —— 需要改中间的字时**点内容框**
+ *   （`ime_cursor_from_tap` 原样保留，IE 趟正是用触摸点的，所以不受影响）。
+ */
+static int g_kr = 0;    /* 默认停在第一排第一个字母上 */
+static int g_kc = 0;
+
+#define IME_KR_CAND  (-1)
+#define IME_KR_ACT    4
+
+static int ime_kcol_count(int kr)
+{
+    if (kr == IME_KR_CAND) {
+        int n = ime_cand_count();
+        int left = n - g_cpage * IME_CAND_N;
+        if (left < 0) left = 0;
+        return left > IME_CAND_N ? IME_CAND_N : left;
+    }
+    if (kr == IME_KR_ACT)
+        return 4;
+    if (kr == 2)
+        return (int)strlen(ime_row(2)) + 1;   /* 多出的第 0 列 = 符号页键 */
+    return (int)strlen(ime_row(kr));
+}
+
+/* 该行现在是否存在（候选行只在有候选时存在；其余行恒在）。 */
+static bool ime_krow_exists(int kr)
+{
+    return kr != IME_KR_CAND || ime_cand_count() > 0;
+}
+
+static void ime_kfocus_clamp(void)
+{
+    if (!ime_krow_exists(g_kr))
+        g_kr = 0;                   /* 候选行没了 → 退回第一排字母 */
+    {
+        int cnt = ime_kcol_count(g_kr);
+        if (cnt <= 0) { g_kc = 0; return; }
+        if (g_kc < 0) g_kc = 0;
+        if (g_kc >= cnt) g_kc = cnt - 1;
+    }
+}
+
+static Rect ime_kfocus_rect(void)
+{
+    ime_kfocus_clamp();
+    if (g_kr == IME_KR_CAND)
+        return ime_cand_rect(g_kc);
+    if (g_kr == IME_KR_ACT)
+        return ime_act_rect(g_kc);
+    if (g_kr == 2 && g_kc == 0)
+        return ime_sym_rect();
+    return ime_key_rect(g_kr, g_kr == 2 ? g_kc - 1 : g_kc);
+}
+
+static bool ime_rect_is_focus(Rect r)
+{
+    Rect f = ime_kfocus_rect();
+    return r.x == f.x && r.y == f.y && r.w == f.w && r.h == f.h;
+}
+
+/* 十字键移动焦点（1 步一格），A 键确认由 dockui_ime_keys 调用。 */
+static void ime_kfocus_move(u32 down)
+{
+    ime_kfocus_clamp();
+    if (down & KEY_DLEFT) {
+        int cnt = ime_kcol_count(g_kr);
+        if (g_kr == IME_KR_CAND && g_kc == 0 && g_cpage > 0) {
+            --g_cpage;              /* 候选行左越界 → 上一页末位（L/R 已让给切格） */
+            g_kc = ime_kcol_count(IME_KR_CAND) - 1;
+            if (g_kc < 0) g_kc = 0;
+        } else {
+            g_kc = (cnt > 0) ? (g_kc + cnt - 1) % cnt : 0;   /* 行内循环 */
+        }
+    } else if (down & KEY_DRIGHT) {
+        int cnt = ime_kcol_count(g_kr);
+        if (g_kr == IME_KR_CAND && cnt > 0 && g_kc == cnt - 1 &&
+            (g_cpage + 1) * IME_CAND_N < ime_cand_count()) {
+            ++g_cpage;              /* 候选行右越界 → 下一页首位 */
+            g_kc = 0;
+        } else {
+            g_kc = (cnt > 0) ? (g_kc + 1) % cnt : 0;
+        }
+    } else if (down & KEY_DUP) {
+        if (g_kr == IME_KR_CAND) { /* 已经在最上面，不动 */ }
+        else if (g_kr == 0) {
+            if (ime_cand_count() > 0) { g_kr = IME_KR_CAND; g_kc = 0; }
+        } else {
+            g_kr--;
+        }
+    } else if (down & KEY_DDOWN) {
+        if (g_kr == IME_KR_ACT) { /* 已经在最下面 */ }
+        else if (g_kr == 3) g_kr = IME_KR_ACT;
+        else g_kr++;
+    }
+    ime_kfocus_clamp();
+}
+
+/* A 键确认：转成该键中心的触摸，复用 dockui_ime_touch 的唯一实现。 */
+static void ime_kfocus_press(void);
+
 /* ★★ 2026-12-26 改版：光标 + 输入法模式
  *
  * 之前所有输入都只能**追加到末尾**，退格键又只删拼音串 ——
@@ -1126,6 +1300,7 @@ static Rect ime_sym_rect(void)
  *   · 点顶部内容框 = 把光标移到离手指最近的字缝 */
 #define IME_MODE_ZH  0
 #define IME_MODE_EN  1
+#define IME_MODE_SYS 2   /* 系统键盘（三态循环的中间展示态；确认后才发 g_sys_req） */
 static size_t g_cur;
 static int    g_ime_mode;
 static bool   g_sys_req;     /* 请求宿主张开系统软键盘（swkbd 无法自绘） */
@@ -1324,6 +1499,95 @@ static void ime_cursor_from_tap(int tx, int ty)
     app_note("ime: cur=%d", (int)g_cur);
 }
 
+/* ★ 2026-12-28：十字键移动光标（之前只能点框）。
+ *   ←/→ 按码点走一格（UTF-8 边界）；↑/↓ 换到相邻可见行，按横向像素
+ *   找最近字缝（与点框同一套算法）。拼音串 [..] 是虚拟段，光标不落进去。 */
+static void ime_cursor_step(int dir)
+{
+    char  *d = ime_buf(NULL);
+    size_t len;
+
+    ime_cur_clamp();
+    len = strlen(d);
+    if (dir < 0) {
+        size_t p;
+
+        if (g_cur == 0)
+            return;
+        p = g_cur - 1;
+        while (p > 0 && ((unsigned char)d[p] & 0xC0) == 0x80)
+            p--;
+        g_cur = p;
+    } else {
+        int cl;
+
+        if (g_cur >= len)
+            return;
+        cl = ime_cp_len(d + g_cur);
+        if (g_cur + (size_t)cl > len)
+            g_cur = len;
+        else
+            g_cur += (size_t)cl;
+    }
+    app_note("ime: cur=%d", (int)g_cur);
+}
+
+static void ime_cursor_vmove(int dir)
+{
+    static ImeView v;
+    int   li = 0, best, i, end;
+    float acc = 0.0f, txr, bestd = 1e9f;
+
+    ime_view_build(&v, ime_input(), ime_dst_now());
+    for (int k = 0; k < v.nlines; ++k)
+        if (v.caret >= v.ls[k])
+            li = k;
+    {
+        int  a = v.ls[li], ln = v.caret - a;
+        char pre[320];
+
+        if (ln < 0) ln = 0;
+        if (ln > (int)sizeof pre - 1) ln = (int)sizeof pre - 1;
+        memcpy(pre, v.shown + a, (size_t)ln);
+        pre[ln] = '\0';
+        txr = (float)text_width(pre);
+    }
+    li += dir;
+    if (li < 0 || li >= v.nlines)
+        return;
+
+    best = v.ls[li];
+    i    = best;
+    end  = v.ls[li + 1];
+    for (;;) {
+        float d = acc - txr;
+
+        if (d < 0) d = -d;
+        if (d < bestd) { bestd = d; best = i; }
+        if (i >= end) break;
+        {
+            int cl = ime_cp_len(v.shown + i);
+
+            if (i + cl > end) cl = end - i;
+            acc += (float)ime_cp_w(v.shown + i, cl);
+            i += cl;
+        }
+    }
+    if (v.comp_len > 0 && best > v.comp_at)
+        best = (best >= v.comp_at + v.comp_len) ? best - v.comp_len : v.comp_at;
+    {
+        size_t dl = strlen(ime_dst_now());
+        const char *s = ime_dst_now();
+
+        if (best < 0) best = 0;
+        if ((size_t)best > dl) best = (int)dl;
+        while (best > 0 && ((unsigned char)s[best] & 0xC0) == 0x80)
+            best--;
+        g_cur = (size_t)best;
+    }
+    app_note("ime: cur=%d", (int)g_cur);
+}
+
 /* ---- 通用行内编辑器（2026-10-27）----------------------------------------
  *
  * 为什么要有这一层：`ui_input_text` 走 system swkbd，而**模拟器里它会弹一个
@@ -1417,6 +1681,7 @@ bool dockui_edit_open(char *dst, size_t cap, const char *title)
 
 void dockui_edit_close(void)
 {
+    g_task_naming = false;
     g_ime = false;
     g_ime_edit = false;
     g_ime_sendable = false;
@@ -1509,6 +1774,7 @@ void dockui_render_ime(void)
         int cline = 0, k;
 
         w_panel(&box, w_c(C_SLOT_BG), w_c(C_SLOT_ACCENT));
+        r_round_rect(&(Rect){ IME_BOX_X + 3.0f, IME_BOX_Y + 4.0f, 3.0f, IME_BOX_H - 8.0f, 0 }, w_c(C_SLOT_ACCENT), 1.5f);
         for (k = 0; k < v.nlines; ++k)
             if (v.caret >= v.ls[k]) cline = k;
 
@@ -1564,12 +1830,13 @@ void dockui_render_ime(void)
             /* ⚠️ ime_cand() 可能返回 NULL（引擎内部缓冲失效/该位无候选）。
              * 直接把 NULL 交给 w_button 会在绘制阶段崩，宁可不画也不崩。 */
             const char *c = (k < n) ? ime_cand(k) : NULL;
-            const bool hit = app_touch_on(&r) || ime_flashing(IME_ID_CAND(i));
+            const bool hit = app_touch_on(&r) || ime_flashing(IME_ID_CAND(i)) ||
+                             ime_rect_is_focus(r);
 
             if (c && c[0])
                 w_button(&r, c,
                          hit ? (W_BTN_SELECTED | W_BTN_PRESSED)
-                             : (k == 0 ? W_BTN_PRIMARY : W_BTN_NORMAL));
+                             : (k == 0 ? W_BTN_PRIMARY : W_BTN_SOFT));
             else
                 w_button(&r, " ", W_BTN_DISABLED);
         }
@@ -1582,7 +1849,9 @@ void dockui_render_ime(void)
     } else {
         const char *hint;
 
-        if (g_ime_mode == IME_MODE_EN)
+        if (g_ime_mode == IME_MODE_SYS)
+            hint = "系统键盘已选 · 再点一次左下按钮打开";
+        else if (g_ime_mode == IME_MODE_EN)
             hint = "英文输入法 · 直接打字";
         else if (pin[0])
             hint = "没有候选 · 按 X 删拼音";
@@ -1590,6 +1859,18 @@ void dockui_render_ime(void)
             hint = "中文输入法 · 打字母出候选";
         w_line((float)W_BOT_MARGIN, IME_CAND_Y + 2.0f, (float)W_BOT_USABLE,
                hint, w_c(C_SLOT_MUTED));
+        /* 候选行空闲时右端提示语音键（ZL）—— 键盘展开时语音标识不再消失。 */
+        {
+            int hw = text_width(hint);
+            int rw = text_width("按住ZL说话");
+
+            if (hw + rw + 16 <= W_BOT_USABLE) {
+                float rx = (float)(R_BOT_W - W_BOT_MARGIN) - (float)rw;
+
+                w_line(rx, IME_CAND_Y + 2.0f, (float)rw, "按住ZL说话",
+                       w_c(C_SLOT_ACCENT));
+            }
+        }
     }
 
     /* ---- 字母/数字/符号键（4 行，几何与旧版一致） ---- */
@@ -1600,41 +1881,46 @@ void dockui_render_ime(void)
         for (int col = 0; col < len; ++col) {
             Rect r = ime_key_rect(row, col);
             char k[2] = { keys[col], 0 };
-            const bool hit = app_touch_on(&r) || ime_flashing(IME_ID_KEY(row, col));
+            const bool hit = app_touch_on(&r) || ime_flashing(IME_ID_KEY(row, col)) ||
+                             ime_rect_is_focus(r);
 
-            w_button(&r, k, hit ? (W_BTN_SELECTED | W_BTN_PRESSED) : 0);
+            w_button(&r, k, hit ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_SOFT);
         }
     }
 
     /* 符号页开关（"123"/"abc"）：第三排左边空位 */
     {
         Rect rs = ime_sym_rect();
-        const int hit = app_touch_on(&rs) || ime_flashing(IME_ID_SYM);
+        const int hit = app_touch_on(&rs) || ime_flashing(IME_ID_SYM) ||
+                        ime_rect_is_focus(rs);
 
         w_button(&rs, g_sym_page ? "abc" : "123",
-                 hit ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
+                 hit ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_SOFT);
     }
 
     /* ---- 底栏：输入法切换 / 空格 / 退格 / 上屏 / 大发送 ---- */
     {
         Rect a0 = ime_act_rect(0), a1 = ime_act_rect(1), a2 = ime_act_rect(2);
-        Rect a3 = ime_act_rect(3), a4 = ime_act_rect(4);
-        const int hit0 = app_touch_on(&a0) || ime_flashing(IME_ID_ACT(0));
-        const int hit1 = app_touch_on(&a1) || ime_flashing(IME_ID_ACT(1));
-        const int hit2 = app_touch_on(&a2) || ime_flashing(IME_ID_ACT(2));
-        const int hit3 = app_touch_on(&a3) || ime_flashing(IME_ID_ACT(3));
-        const int hit4 = app_touch_on(&a4) || ime_flashing(IME_ID_ACT(4));
-        const bool up_ok = (g_ime_mode == IME_MODE_ZH) && pin[0];
+        Rect a3 = ime_act_rect(3);
+        const int hit0 = app_touch_on(&a0) || ime_flashing(IME_ID_ACT(0)) ||
+                         ime_rect_is_focus(a0);
+        const int hit1 = app_touch_on(&a1) || ime_flashing(IME_ID_ACT(1)) ||
+                         ime_rect_is_focus(a1);
+        const int hit2 = app_touch_on(&a2) || ime_flashing(IME_ID_ACT(2)) ||
+                         ime_rect_is_focus(a2);
+        const int hit3 = app_touch_on(&a3) || ime_flashing(IME_ID_ACT(3)) ||
+                         ime_rect_is_focus(a3);
+        const char *mode_lbl = (g_ime_mode == IME_MODE_EN) ? "英文输入"
+                             : (g_ime_mode == IME_MODE_SYS) ? "系统键盘" : "中文输入";
 
-        w_button(&a0, (g_ime_mode == IME_MODE_EN) ? "英文输入" : "中文输入",
-                 hit0 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
-        w_button(&a1, "空格", hit1 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
-        w_button(&a2, "退格", hit2 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL);
-        w_button(&a3, "上屏", up_ok ? (hit3 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_NORMAL)
-                                    : W_BTN_DISABLED);
-        w_button(&a4, g_ime_sendable ? "发送" : "收起",
-                 hit4 ? (W_BTN_SELECTED | W_BTN_PRESSED)
-                      : (g_ime_sendable ? W_BTN_PRIMARY : W_BTN_NORMAL));
+        w_button(&a0, mode_lbl,
+                 hit0 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_SOFT);
+        /* 空格放大（宽 106），不再跟「删除」一样只有 42 宽。 */
+        w_button(&a1, "空格", hit1 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_SOFT);
+        w_button(&a2, "删除", hit2 ? (W_BTN_SELECTED | W_BTN_PRESSED) : W_BTN_SOFT);
+        w_button(&a3, g_ime_sendable ? "发送" : "收起",
+                 hit3 ? (W_BTN_SELECTED | W_BTN_PRESSED)
+                      : (g_ime_sendable ? W_BTN_PRIMARY : W_BTN_SOFT));
     }
 }
 
@@ -1659,6 +1945,10 @@ static void ime_do_space(void)
 }
 
 /* 底栏「输入法」键：中文 → 英文 → 系统（只有能发送的键盘给系统这一档） */
+/* 底栏左一格的三态循环（2026-12-27 用户要求）：
+ *   中文输入 → 英文输入 → 系统键盘（按钮上明确显示这三个名字）。
+ * 前两步只换自绘键盘的模式/按钮文案；停在「系统键盘」时再点一次才真正
+ * 发 g_sys_req 调起系统软键盘 —— 不会一点就闪没，也能在模拟器里安全验三态。 */
 static void ime_mode_cycle(void)
 {
     if (g_ime_mode == IME_MODE_ZH) {
@@ -1667,7 +1957,13 @@ static void ime_mode_cycle(void)
         app_note("ime: mode=EN");
         return;
     }
-    if (g_ime_sendable) {
+    if (g_ime_mode == IME_MODE_EN && g_ime_sendable) {
+        g_ime_mode = IME_MODE_SYS;
+        app_status_set("已选系统键盘（再点一次「系统键盘」打开）");
+        app_note("ime: mode=SYS");
+        return;
+    }
+    if (g_ime_mode == IME_MODE_SYS && g_ime_sendable) {
         /* 调起系统软键盘：宿主看到 g_sys_req 会开 swkbd 并收起本键盘 */
         g_sys_req = true;
         app_status_set("切换到系统输入法");
@@ -1757,19 +2053,13 @@ bool dockui_ime_touch(int tx, int ty)
     /* 底栏动作 */
     {
         Rect a0 = ime_act_rect(0), a1 = ime_act_rect(1), a2 = ime_act_rect(2);
-        Rect a3 = ime_act_rect(3), a4 = ime_act_rect(4);
+        Rect a3 = ime_act_rect(3);
 
         if (w_hit(&a0, tx, ty)) { ime_flash(IME_ID_ACT(0)); ime_mode_cycle(); return true; }
         if (w_hit(&a1, tx, ty)) { ime_flash(IME_ID_ACT(1)); ime_do_space(); return true; }
         if (w_hit(&a2, tx, ty)) { ime_flash(IME_ID_ACT(2)); ime_do_backspace(); return true; }
         if (w_hit(&a3, tx, ty)) {
             ime_flash(IME_ID_ACT(3));
-            if (g_ime_mode == IME_MODE_ZH)
-                ime_commit_idx(0);
-            return true;
-        }
-        if (w_hit(&a4, tx, ty)) {
-            ime_flash(IME_ID_ACT(4));
             /* 还在拼的那一段先上屏，再决定发还是收 */
             if (g_ime_mode == IME_MODE_ZH && ime_cand_count() > 0)
                 ime_commit_idx(0);
@@ -1782,17 +2072,40 @@ bool dockui_ime_touch(int tx, int ty)
     return true;      /* 键盘展开时，点空白也不该穿透到别的面板 */
 }
 
+/* A 键确认的实现：见文件前面「键盘焦点模型」注释。 */
+static void ime_kfocus_press(void)
+{
+    Rect r = ime_kfocus_rect();
+
+    dockui_ime_touch((int)(r.x + r.w * 0.5f), (int)(r.y + r.h * 0.5f));
+    /* 记一笔"实体键按下了哪个位置的键、按完输入框有多少字节"：
+     * 验收据此验证"十字键移动 + A 确实打出了字"（而不是只有光标在跑）。 */
+    app_note("ime: keypress focus=%d,%d -> in=%d pin=%d",
+             g_kr, g_kc, (int)strlen(ime_buf(NULL)),
+             (int)strlen(ime_input()));
+}
+
 void dockui_ime_keys(u32 down)
 {
+    /* ★★ 2026-12-27：十字键 = **在键位网格上选键**（不再移动文本光标）。
+     *
+     *   以前这里是 ime_cursor_step（只移动文本框光标、不产生字母），
+     *   于是用实体键打字的人按了十字键只看到光标在跑、字一个没多 ——
+     *   这就是用户报的"输入法极其不灵敏"的真身（详见焦点模型注释）。
+     *   现在十字键选键、A 输入（走 ime_kfocus_press → dockui_ime_touch）。
+     *   需要改已上屏的中间文字时，用**手点内容框**（ime_cursor_from_tap）。 */
+    if (down & (KEY_DLEFT | KEY_DRIGHT | KEY_DUP | KEY_DDOWN)) {
+        ime_kfocus_move(down);
+        return;
+    }
+
     /* 翻页：L/R 两个键 */
     if (down & KEY_L) { ime_flash(IME_ID_ACT(0));
                         if (g_cpage > 0) --g_cpage; return; }
     if (down & KEY_R) { ime_flash(IME_ID_ACT(0)); ++g_cpage; return; }
 
     /* B 不在这里处理：宿主屏（sc_chat / sc_keyedit 等）在自己开头统一接管 */
-    if (down & KEY_A) { ime_flash(IME_ID_ACT(3));
-                        if (g_ime_mode == IME_MODE_ZH) ime_commit_idx(0);
-                        return; }
+    if (down & KEY_A) { ime_kfocus_press(); return; }
     if (down & KEY_X) { ime_flash(IME_ID_ACT(2)); ime_do_backspace(); return; }
 
     /* 对话页（g_ime_sendable）：
@@ -1800,7 +2113,7 @@ void dockui_ime_keys(u32 down)
      *   SELECT = 收起键盘（不发送，字留在输入框里）
      * 别的宿主：Y = 空格。 */
     if (g_ime_sendable && (down & KEY_Y)) {
-        ime_flash(IME_ID_ACT(4));
+        ime_flash(IME_ID_ACT(3));
         if (g_ime_mode == IME_MODE_ZH && ime_cand_count() > 0)
             ime_commit_idx(0);
         g_send_req = true;
@@ -1808,7 +2121,7 @@ void dockui_ime_keys(u32 down)
     }
 
     if (g_ime_sendable && (down & KEY_SELECT)) {
-        ime_flash(IME_ID_ACT(4));
+        ime_flash(IME_ID_ACT(3));
         if (g_ime_mode == IME_MODE_ZH && ime_cand_count() > 0)
             ime_commit_idx(0);
         g_ime = false;              /* 只收起键盘；字已经在上屏目标里了 */
@@ -2222,9 +2535,21 @@ void dockui_render_opt(void)
     if (!opt_avail(g_opt_sel))
         g_opt_sel = opt_step_row(g_opt_sel, +1);
 
+    /* ★ 2026-12-28：卡片化 —— 面板 + 行分隔线 + 选中行浅青底/左侧主色条。
+     *   几何（OPT_Y0 / OPT_H / 行距）和触摸命中区一个像素都不动。 */
+    {
+        Rect card = { 6.0f, OPT_Y0 - 2.0f, (float)(R_BOT_W - 12),
+                      (float)OPT_ROWS * (OPT_H + 2.0f) + 2.0f, 0 };
+
+        w_panel(&card, w_c(C_SLOT_PANEL), w_c(C_SLOT_LINE));
+    }
+
     for (int i = 0; i < OPT_ROWS; ++i) {
-        char lab[40], val[40], line[96];
+        char lab[40], val[40];
         Rect r;
+        const bool on  = opt_avail(i);
+        const bool sel = on && (i == g_opt_sel);
+
         r.x = x;
         r.y = OPT_Y0 + (float)i * (OPT_H + 2.0f);
         r.w = w;
@@ -2232,23 +2557,27 @@ void dockui_render_opt(void)
 
         opt_label(i, lab, sizeof lab);
         opt_value(i, val, sizeof val);
-        /* 一行放不下"标签 ……… 值"：值和标签分别画，值右对齐 */
-        snprintf(line, sizeof line, "%s", lab);
-        {
-            const bool on = opt_avail(i);
-            /* 不可用的行：不画选中底色（那个底色等于告诉用户"这行能操作"）。 */
-            r_rect(&(Rect){ 0, r.y - 2, R_BOT_W, OPT_H - 2, 0 },
-                   (on && i == g_opt_sel) ? w_c(C_SLOT_ACC_LT) : w_c(C_SLOT_BG));
-            r_text(&(Rect){ x + 8, r.y + 3, w - 100, 16, 0 }, line,
-                   !on ? w_c(C_SLOT_FAINT)
-                       : (i == g_opt_sel ? w_c(C_SLOT_ACC_DK) : w_c(C_SLOT_FG)));
+
+        if (sel) {
+            r_round_rect(&(Rect){ r.x + 2.0f, r.y - 1.0f, w - 4.0f, r.h, 0 },
+                         w_c(C_SLOT_ACC_LT), 5.0f);
+            r_round_rect(&(Rect){ r.x + 5.0f, r.y + 3.0f, 3.0f, r.h - 8.0f, 0 },
+                         w_c(C_SLOT_ACCENT), 1.5f);
         }
+        if (i < OPT_ROWS - 1)
+            r_hline(r.x + 8.0f, r.y + r.h, w - 16.0f, w_c(C_SLOT_LINE));
+
+        r_text(&(Rect){ x + 12.0f, r.y + 3.0f, w - 108.0f, 16, 0 }, lab,
+               !on ? w_c(C_SLOT_FAINT)
+                   : (sel ? w_c(C_SLOT_ACC_DK) : w_c(C_SLOT_FG)));
 
         {
             int vw = text_width(val);
-            r_text(&(Rect){ (float)(W_BOT_MARGIN + W_BOT_USABLE - vw), r.y + 3,
-                            (float)(vw + 2), 16, 0 }, val,
-                   !opt_avail(i) ? w_c(C_SLOT_FAINT) : w_c(C_SLOT_ACC_DK));
+            RColor vc = !on ? w_c(C_SLOT_FAINT)
+                            : (sel ? w_c(C_SLOT_ACCENT) : w_c(C_SLOT_ACC_DK));
+
+            r_text(&(Rect){ (float)(R_BOT_W - 12 - vw), r.y + 3.0f,
+                            (float)(vw + 2), 16, 0 }, val, vc);
         }
     }
 
@@ -2713,6 +3042,8 @@ void dockui_ime_open_mode(int mode)
 {
     ime_reset();
     g_cpage = 0;
+    g_kr = 0;
+    g_kc = 0;                   /* 每次展开键盘，键位焦点都回 (0,0)，不留在底栏 */
     g_ime = true;
     g_ime_sendable = false;     /* 由宿主自己显式打开（见 allow_send） */
     /* 上一次会话可能留了一个没被取走的"发送"登记。
@@ -2725,9 +3056,27 @@ void dockui_ime_open_mode(int mode)
     ime_cur_clamp();
 }
 
+int dockui_ime_mode_now(void)
+{
+    /* 停在「系统键盘」展示态被 sysreq 带走后，回来落回中文输入最顺手 */
+    return (g_ime_mode == IME_MODE_EN) ? DOCKUI_IME_MODE_EN : DOCKUI_IME_MODE_ZH;
+}
+
 void dockui_ime_open(void)
 {
     dockui_ime_open_mode(DOCKUI_IME_MODE_ZH);
+}
+
+/* ★ 2026-12-27：把输入光标移到**已上屏文字末尾**。
+ * 给语音结果用：asr_apply 是把识别文字**追加到末尾**的，若 g_cur 还停在
+ * 文本开头，内容框只显示光标附近两行，新追加的整段就在视野外 ——
+ * 用户看到的就是"语音根本没返回"（字其实在缓冲里）。 */
+void dockui_ime_cursor_end(void)
+{
+    char *d = ime_buf(NULL);
+
+    g_cur = d ? strlen(d) : 0;
+    ime_cur_clamp();
 }
 
 void dockui_ime_close(void)

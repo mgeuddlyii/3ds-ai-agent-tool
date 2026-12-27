@@ -673,6 +673,10 @@ long hx_perform(const HxReq *req, HxSink on_body_fn, void *user,
             for (int i = 0; req->headers[i]; ++i)
                 hl = curl_slist_append(hl, req->headers[i]);
         }
+        /* ★ 2026-12-27：POST 超过 1KB 时 libcurl 会自动加 `Expect: 100-continue`，
+         *   然后**先等最多 1 秒**看服务端回不回 100 —— 语音上传每条都白吃这一秒。
+         *   空值的 `Expect:` 头是 libcurl 约定的"关掉这个行为"写法：身体立刻发。 */
+        hl = curl_slist_append(hl, "Expect:");
         /* ★ 无论有没有头都要设：池子里的 handle 可能还指向上一条请求
          * 已经 free 掉的 slist，那是**野指针**。这条 if 不能省。 */
         if (hl || poolable)

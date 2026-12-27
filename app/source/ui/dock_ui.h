@@ -22,6 +22,7 @@
 
 #include <3ds.h>
 #include <stdbool.h>
+#include "keystore.h"
 
 #define DOCKUI_PANEL_N   5       /* 键盘 / 项目 / 文件 / 浏览 / 状态 */
 #define DOCKUI_RAIL_Y  168.0f
@@ -101,6 +102,9 @@ void dockui_ime_keys(u32 down);
 int  dockui_pick_target(void);          /* 正在为哪个任务挑；<0 = 没有 */
 bool dockui_pick_apply(int k);          /* 把第 k 套可用 API 绑给那个任务 */
 void dockui_pick_cancel(void);          /* 退出挑选，保持默认 */
+/* 可用 API 列表的唯一来源（keystore 有 Key 的条目 + 已登录豆包），选 API 页共用 */
+int  dockui_api_ready_count(void);
+const KeyEntry *dockui_api_ready_at(int k);
 
 void dockui_render_opt(void);
 bool dockui_touch_opt(int x, int y);
@@ -124,11 +128,16 @@ void dockui_ime_open(void);
 #define DOCKUI_IME_MODE_ZH 0
 #define DOCKUI_IME_MODE_EN 1
 void dockui_ime_open_mode(int mode);
+int dockui_ime_mode_now(void);          /* 当前输入模式：DOCKUI_IME_MODE_ZH / EN */
+/* 新建任务的自绘起名（替代系统 swkbd）：SELECT/「收起」确认、B 取消 */
+bool dockui_task_naming_active(void);
+void dockui_task_naming_finish(bool apply);
 
 /* 用户在输入法底栏切到「系统输入法」时登记。宿主取走（即清）后去调 swkbd。
  * 只有 g_ime_sendable 的键盘（对话页）会登记；其他宿主永远拿到 false。 */
 bool dockui_ime_take_sysreq(void);
 void dockui_ime_close(void);
+void dockui_ime_cursor_end(void);
 
 /* 键盘里允不允许"直接发送"（Y = 发送 / SELECT = 收起，动作行多一格「发送」）。
  *

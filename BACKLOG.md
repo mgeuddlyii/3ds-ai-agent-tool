@@ -475,3 +475,102 @@ ap.add_argument("--passes", default="ABCDEFGHIJKLMNOPQRST", ...)   # ← 写死�
 与第二排按钮（114 起）**重叠 8px**，路径被压掉一半 ——
 **两个 Rect 各自都合法，读代码看不出来，是截图照出来的**。
 现在回归里的 `layout_voverflow` 会直接报。
+
+## 2026-12-27 01:06 · 发布判断 + 「AI 操控员」全屏浮层设想（未动代码）
+
+**发布判断（当前不建议按"正式可用"发）**
+- 0.99.25 尚未成功上真机（FTP 链路超时，SD 上的 3dsx 可能已残缺/被删）；输入法改版 + 思考浮层 + 键盘格删页都只在模拟器跑过冒烟（IE/M/SB/G/T 绿），全量回归未跑；「2」趟基线本来就红（确认屏焦点）。
+- 翻译插件、AI 操控员插件仍未完成/未真机验证；宣传口径必须保留「测试中」。
+- 建议：视频定时往后再延，先真机实测 0.99.25 + 跑全量回归再定。
+
+**新设想：3gx 热键呼出的全屏浮层（仿 Rosalina 菜单，遮住整个下屏）**
+- 热键（用户可设，默认如 L+R+SELECT）→ 任意游戏内把整个下屏接管成浮层 UI（插件直接画两屏 framebuffer / 或借 lcd.c）。
+- 浮层内：AI 看当前上/下屏（截屏 → 视觉模型）→ 注入按键操作上/下屏；含「显示上屏 / 操作下屏」等开关。
+- 输入命令用**语音**（内置麦克风 → ASR）为主：下屏空间太小，打字不现实；语音链可参考 AIConsole 的 asr/voice 经验，但插件内要自带网络栈/MIC 采集。
+- 风险：插件内 gfxInitDefault 与游戏争 gsp GPU、插件内 HTTPS、MIC 与游戏音频抢占；需先做最小 PoC（热键呼出浮层 + 画面可见）再谈 AI。
+
+## 2026-12-27 01:2x · 0.99.26（code 125）：AI 操控员 3gx 整屏面板 + 开机自启动
+- 插件 `plugin/agent/main.c`：热键改为呼出/收起面板（agent.ini hotkey= 可配，默认 L+R+SELECT；解析见 parse_hotkey/keymask_one）；xfer_cb 中热键 → g_abort_req + g_open_panel_req（中止后开面板）；worker 状态机：panel 分支（↑↓选 / A切 / B关，每次重画 + 20ms sleep）/ g_ai_run → do_step；g_op_bottom 控制 hold_key 注入。
+- 新 `overlay.c/h`（下屏 320x240 合成缓冲 + font16 中文字 + 镜像缩放）与复制来的 `font16.c/h`（取自 translate，GB2312）；Makefile SRCS_C 加 overlay.c font16.c。agent.3gx 987,855→1,264,739 B（3gxtool 警告 >2MiB 只剩 3MiB heap，未真机验）。
+- 面板行：AI 操控 / 展示上屏（上屏 400x240→240x144 镜像，lcd_grab）/ 操作下屏；字体缺字画方框；↑↓ 字库已确认有。
+- sc_plugins.c：PM_ACFG 加第 4 行「开机自启动 开/关」（g_a_boot，agent_boot_apply：开=install_builtin(0) 或开 loader；关=remove default.3gx；agent.ini 写 autostart=）。help_agent 文案同步。ACFG_ROWS 3→4。
+- 版本 0.99.26 / code 125：3dsx 8,077,820、cia 5,756,864；dist/AIConsole-0.99.26-pack.zip OK。模拟器 3 趟（插件页）PASS。未推 3DS、未真机验。
+- 未做：语音命令、触摸注入下屏；面板开着按键会漏给游戏。
+
+## 2026-12-27 08:4x · 0.99.27（code 126）：语音延迟优化（实测根因 + 改动）
+- **根因（PC 实测）**：`https://vop.baidu.com/server_api` 回 `Connection: close`（persist 池白搭，每句重走 DNS+TCP+TLS，3DS 上秒级）；`http://vop.baidu.com/server_api` 回 `Connection: keep-alive`，Python http.client 连续 3 次 0.30→0.20→0.12s 确认 socket 复用；`pro_api`（极速版 dev_pid=80001）HTTPS 同样 close，PC 耗时 0.47s 与标准版 0.49s 无明显差。
+- asr.c：百度默认改 http 端点（asr.txt `baidu_https=1` 可切回）；`baidu_token` deadline unsigned→u64（32 位毫秒 2^32 回绕 bug）+ token 落盘 `sdmc:/3ds/aiconsole/baidu_token.txt`。
+- httpx.c：统一给空 `Expect:` 头，关掉 libcurl 大 POST 的 100-continue 白等（PC 实测 -70ms，3DS 最多省 1s）。
+- 版本 0.99.27/code 126；3dsx 8,078,704 / cia 5,757,376 / pack 9,953,002；模拟器 IE PASS。未真机验，未推 GitHub（0.99.26/27 均本地）。
+- 待优化（未做）：① 上传仍是 30-50KB/s ÷ 16k16bit=32KB/s，3 秒话约 100KB≈2-3s；压缩只能 AMR(8k 窄带，伤准确率) 或 AAC(3DS 无编码器)；② 真·流式（百度实时语音 WS，边说边传，松手后 <1s）需 WebSocket 客户端，工作量大；③ 百度极速版 pro_api 仅普通话、配额独立，未敢默认切；④ VAD 尾 800ms 与 token 首次换取可再压。
+
+## 2026-12-27 08:5x · 模拟器网络实测（更正旧说法）
+- 模拟器可出网（走宿主网络）。9 趟 probe：cold conn=.06 tls=.59 total=.64 → warm conn=0 tls=0 total=.03 PASS。H 趟临时真 deepseek key：chat ok http=200 len=316 stream=1 PASS。Y 趟临时 provider=baidu（0.99.27）：第1句 `net dns=0 conn=.03 tls=0 total=.79`，第2句 `conn=0 tls=0 total=.32`（HTTP 复用成功）；静音音频百度回空/幻觉。临时夹具与 keys/asr 已还原。
+- "模拟器不能出网"错在混淆三件事：httpc 只到 TLS1.1（F 趟红）、UP 趟偶发 OSS 失败、Azahar 麦克风采不到真声（≠没网）。以后网络验证一律用 curl 路径的趟。
+
+## 2026-12-27 08:5x · 网络验证汇总（模拟器 = 宿主机网络）
+- 对话：H 趟真 DeepSeek 200/流式 316 字；host chat 200 0.70s。
+- 语音：Y(baidu) 200，二次请求 conn/tls=0、0.32s；TTS→ASR 闭环 err_no=0（4.44s 音频 0.55s，文字基本对）。
+- 可达：8 家国内 chat 全通（401）、doubao web 302、openrouter 200；openai/gemini/grok/mistral 不可达（TCP 超时）；baidu ASR 三端点 200；groq 403（CF 拦）；moark 405；azure 404；OTA OSS 200 / update.acrac.cn TLS 握手超时。
+
+## 2026-12-27 09:2x · 0.99.28（code 127）：上下文环找回 + 对话 UI 美化 + 输入法补全
+- **上下文环找不到的根因**：旧坐标 (296,66)/(293,66) 画在已废弃的"输入框视图"页眉下，0.99.25 后那条路走不到 → 环既画不出也点不到。现移到顶屏页眉：(240,0,70,24) 整块可点，环 (293,12) r=10/6 + 左侧百分比；点开下屏上下文弹窗。
+- 对话屏 UI：滑轨页签改标签条（选中青底白字）；选项页卡片化；顶屏用户消息加浅青底带；按钮新增 W_BTN_SOFT 软键帽（危险键区分主色）。
+- 输入法：候选/字母/符号键/底栏全部软键帽化；候选非首选软键帽；无候选提示右侧补「←→移光标」；十字键 LEFT/RIGHT 移光标（已有 ime: cur= 验收）。
+- 验收：模拟器 IE / G 趟 PASS（14 张截图）；0.99.28 3dsx 8,080,908 / cia 5,758,912 / pack 9,955,529；未推 GitHub（含 0.99.26 插件改动，本地）。
+
+## 2026-12-27 10:0x · 0.99.29/0.99.30（code 128/129）：圆角 UI + 环非常驻 + 真实模型刁钻测试（发现并修动作解析 bug）
+- 0.99.29：环改「仅流式请求中显示」；render_2d 新增 r_round_rect / r_round_frame；w_panel(6px) / w_button(5px) / IME 键帽 / 选项卡片/选中行/IME 输入框全部圆角；移除页脚「点环看上下文用量」常驻提示。
+- 0.99.30（真模型实测发现）：AGENT.md 教模型写 `[[ACT: file.write ...]]`（冒号后有空格），而 actions.c 直接取头部 → hdr 以空格开头 → hdr_match 全不中 → ACT_UNKNOWN（status: 不认识的动作 name=report.html）。修复：跳过前导空格/制表符再匹配。
+- 真 Key（deepseek-chat，reply_len=长）模拟器测试：round1 file.write report.html → 确认屏 → 允许 → 落盘 out/report.html（1034 B）→ auto back；round2 markdown 表格回复；round3 纯表格回复渲染正常（顶屏表格网格 Q1-Q4 可见）。发现限制：CHAT_TEXT=150 字节（用户输入约 40 汉字即截断）；中档 max_tokens=600 会把含 HTML 动作的回复截在 [[/ACT]] 前导致动作失效（长档 1200 够小文件）。均未改。
+- 产物 release/AIConsole-0.99.30.* + dist pack（9,958,312）；模拟器 IE/G PASS（29/30 轮次）；测试临时夹具（真 Key/phrases/config/azahar_test.py）已全部还原。
+
+## 2026-12-27 10:3x · 0.99.31（code 130）：Agent 式步骤可见 + 代码折叠
+- 动作结果 MSG_ACTION 改圆角步骤卡（浅青底 + 左侧主色条 +「动作 · 结果」）；不再混在正文里。
+- MSG_CODE（HTML 卡片）默认折叠：头行（文件名/运行）+ 前 2 行预览 +「…… 另有 N 行已折叠」；``` 围栏默认折叠前 3 行 + 尾注。每消息独立 code_open。
+- 下屏页眉新增「展开/收起」按钮（与运行并排，g_code_vis 指当前可见带代码消息，模态时让位）；点击重算高度并 reanchor。
+- 验证：模拟器 HC（含点展开/收起 status 记 code toggle #2 open=1→0）、O、IE 均 PASS；产物 0.99.31 3dsx 8,085,124 / cia / pack；未推 GitHub。
+
+## 2026-12-27 12:0x · 0.99.32（code 131）：修「未知动作弹确认屏 + 对话链断裂」
+- **bug 机制**（用户报：「AI 想做一个动作，弹提示说不在白名单内，然后返回，对话流也被切断了……L4/L3 也不该弹这种东西」）：
+  `actions_parse` 对名字不匹配的返回 `ACT_UNKNOWN` → sc_chat 推 `SCREEN_CONFIRM` → 该屏 `can_allow()` 假 → 只有「返回」按钮 → `confirm_handle` 走 `if (g_done || !can_allow())` 分支 `app_pop()`，**不 store_result、不 app_auto_continue_set** → 退回对话屏后模型无结果、无下一轮请求 → 多步任务停摆。
+- **修法三层**：
+  ① `shared/actions.c` 新增 `actions_can_run(ActionId)`（原确认屏 `can_allow()` 的白名单搬过去，逐项显式列举）→ 确认屏 `can_allow()` 改成直接调它；sc_chat 用同一判据**在源头拦截**：不推屏，改内联步骤卡 + store_result（带 actname）+ audit DENY + auto_continue。
+  ② `ActionReq` 新增 `char actname[40]`（模型原样写的动作名，解析时按空白截取）；审计 `actions_audit` 新增 ACT_UNKNOWN 分支记 `act=<名字>`（原来落兜底记成 `name=<文件名>`，事后看不出错在哪个谓词）。
+  ③ sc_confirm 的 `!can_allow()` 分支也补齐审计/回灌/续跑（兜底：万一别的路径推进来不再断链）。
+- **新增 i18n**：S1057（模型侧：「动作名「%s」不在动作表里，没有执行。只能用 AGENT.md §2 列出的动作名。」）、S1058（界面侧：「不认识的动作「%s」，已跳过」）。
+- **离线剧本新增触发词**：「错误动作 / 不认识的动作 / 假动作」→ 吐 `[[ACT:file.apend name=agent_demo.txt]]`，稳定复现笔误。
+- **新增验收趟 UA**（SCRIPT_UA + stage_phrases_ua + 断言）：4 条硬证据 = 走 inline 路径且带 actname / 没有 SCREEN_CONFIRM / `act result(105 B)` 点名 file.apend / `auto: continue #1`；外加审计 DENY 无 ALLOW。**PASS（24 张截图）**。
+- **顺手修两处尺子问题**（非产品 bug）：
+  · 趟 `2` 三条断言长期假红 —— 脚本仍按"默认焦点=拒绝"写，实际 2026-12-04 起默认是「允许」→ 补 `key RIGHT` 先移到拒绝；`wait 40`→`wait 400`（拒绝触发自动续跑，40 帧时按键全打在流式里被吞）。
+  · 趟 `2` 的 system 长度判据 `syslens[-1] > syslens[0]` 改成「任意一轮更长」—— 消费回灌的是自动续跑那轮（实测 31683→31823→31683），手动第三轮已消费完。
+- 回归：**O / UA / LV / IE / G / 2 全 PASS**（88+34 张截图）。
+- 产物：`release/AIConsole-0.99.32.3dsx` 8,086,364 / `.cia` 5,762,496；`dist/AIConsole-0.99.32-pack.zip` 9,963,532（make_pack RESULT: OK）。**未推 GitHub、未真机验。**
+
+## 2026-12-27 12:4x · 0.99.33（code 132）：修 L/R 肩键切不动滑轨 + 输入法 B 直接退主界面
+- **Bug1（L2/LR 切不了顶上那几格）**：L/R 处理原写在 chat_handle 末尾（KEY_SELECT 之后），被两道 return 闸挡死：①`if (g_tab > 0){...return;}` 面板分支 ②`if (dockui_ime_active()){...return;}` 输入法分支。表现：只在第 0 格有效，一进键盘格（IME 必开）就不动。修法：L/R 提到这两道闸**之前**（IME 分支之前）；`live_pad_keys` 原来完全不读 L/R，一并补上（放在其 IME 分支之前，优先级与主循环一致）。删掉了后面那份重复的旧 L/R 块。代价：IME 候选页 L/R 翻页便利键让位（↑↓ 仍可翻页）。
+- **Bug2（输入法按 B 直接退主页面）**：`chat_handle` 的 B 分支里 `dockui_ime_close()` 后**没 return**，继续落到 `app_pop()`。修法：B 分层退 —— 有拼音先 `ime_reset()`；无字则只 `dockui_ime_close()`，若 `g_tab==1` 归 0 并 `chat_tab_after(prev)`，提示新增 S1059「键盘已收起（再按 B 离开对话）」，`app_note("chat: B -> ime closed (stay on screen)")`；只有键盘已收起时按 B 才 `app_pop()`。
+- **新验收趟**：`LR`（脚本 R,R,R,L,L,L → status 序列 `1,2,3,2,1,0`）、`BK`（B→B，验第一次 B 有 `ime closed` 记录、end_screen=SCREEN_HOME 来自第二次 B）。
+- **排查插曲（行尾污染）**：中途用 Python `open(p,'w')` 文本模式写文件，把原本 LF 的文件写成了 CRLF，造成 sc_chat.c 6669 行假 diff。已逐文件对照 `git show HEAD:` 的 CRLF 占比恢复各自原行尾（actions.h/asr.c/chatapi.c/sc_confirm.c/widgets.h 原本就是 CRLF，保持 CRLF；其余 LF）。**教训：改仓库文件用 Edit 工具，或用 python 时显式 newline='' / 二进制读写。**
+- 验证：**LR / BK / UA / O / LV / IE / G / 2 共 8 趟全 PASS**（142 张截图）。趟 7 的 4 条红经 `git stash` 后用改动前代码复跑**同样全红** → 确认是基线问题（页脚轮播/像素比对类），非本次引入。
+- 产物：`release/AIConsole-0.99.33.3dsx` 8,086,756 / `.cia` 5,763,008；`dist/AIConsole-0.99.33-pack.zip` 9,964,484（make_pack OK）。**未推 GitHub。**
+
+## 0.99.34（code 133）：修输入法实体键打不了字 + 语音结果看不见 + 删除按钮正名
+- **实体键焦点模型**（sc_dock.c）：以前十字键绑文本光标（只移光标不出字）、英文模式 A 空操作、Y 直接发送 → 实体键打不出字（用户感知为「输入法极不灵敏」，而触摸本身 10 点 10 中）。现十字键移动键位焦点（g_kr/g_kc，kr=-1 候选行、0..3 字母/数字行、4 底栏；row2 的 kc=0 是符号键），A 调 ime_kfocus_press() → dockui_ime_touch(键中心)，与触摸共用唯一实现。文本光标改点内容框（ime_cursor_from_tap 不变）。候选行 ←→ 越界自动翻 g_cpage（补 L/R 让位切格后的翻页）。open_mode 重置 g_kr=g_kc=0。
+- **语音结果可见**：sc_chat.c asr_apply 在识别成功分支切 g_tab=1 + chat_tab_after + 必要时 chat_ime_enter() + dockui_ime_cursor_end()（光标移到末尾，内容框跟到可见区）。模拟器测不了真声，待真机 ZL 验。
+- **删除按钮**：底栏「退格」改名「删除」（i18n 若走 S 编号见源码）；X 键仍是快捷删除。
+- 新验收趟 **EKB**（纯实体键打 h→hi→删除，断言 keypress 序列 [(1,5,1,0),(0,7,2,0),(4,2,1,0)]）PASS；EKB/IM2/IE/LR/BK 全 PASS。产物 release/AIConsole-0.99.34.3dsx / .cia、dist/AIConsole-0.99.34-pack.zip。
+
+## 0.99.35（code 134）：对话页布局与操作逻辑五项改版
+- 滑轨 6 格移到上屏蓝带子（w_top_header 自定义绘制，去掉「对话」标志），输入法展开也常驻可见；下屏 y=24 不再画滑轨。
+- 十字键 ←→ 不再切格（只动当前格内部），切格只走 L/R 肩键；4 条提示文案 S0167/S0956/S0962/S0963 同步改。
+- 底栏删掉「上屏」键，4 键布局：中文/英文/系统键盘三态切换（前两点只切状态显示，停在「系统键盘」再点一下才调 swkbd）、加宽空格、删除、发送。
+- 语音标识：页眉按钮改「按住ZL说话」，IME 第三排右空位加可点语音小按钮，候选行无候选时右侧提示「按住ZL说话」。
+- 验收：UI3（新增）与 EKB/IM2/LR/BK/UA/ST 共 7 趟 PASS；IE 因删上屏改坐标后已修脚本，IE/BR/O 复跑被用户打断未确认结果。产物 release/AIConsole-0.99.35.* 与 dist/AIConsole-0.99.35-pack.zip 已生成。未推 FTP（用户说 FTP 未开），未推 GitHub。
+
+## 0.99.36（code 135）：系统键盘返回落点 + 豆包项目可选 + 新建任务自绘起名 + 项目格 X 归位
+- **系统键盘返回**：sc_chat.c sysreq 分支删掉 `if (g_tab == 1) g_tab = 0;`。存 `prev_tab`/`dockui_ime_mode_now()`，open_keyboard() 返回后若 prev_tab==1 重绑 `g_input` 并 `dockui_ime_open_mode(prev_mode)` + `allow_send(true)`，留在键盘格并展开输入法；ime_reset 只清拼音串不动文字。日志 `chat: syskbd back -> tab=... ime=...`。（swkbd 在 Azahar 弹 Qt 窗口卡脚本，真机 ZL/底栏切系统键盘后返回需真机确认。）
+- **豆包项目可选且不被盖**：可用列表唯一来源 `dockui_api_ready_count/at`（keystore 有 Key 条目 + 已登录豆包 `db_load_cookie()&&db_has_cookie()`，合成 `g_doubao_entry` name="豆包(登录)" provider/model="doubao"），`sc_pickapi.c` 删本地重复实现改用它。`task_set_api` 遇 DOUBAO 格式走 `keystore_clear_active()`。`chat_reload_project` 同步 `g_provider/g_model` 为当前项目绑定；`chat_enter` else 分支在激活项目 fmt==DOUBAO 时优先项目而非 `key.txt`。结尾加 `app_note("chat: provider=%s model=%s")` 供断言。
+- **新建任务自绘起名**：`new_task()` 改调 `dockui_edit_open(g_newtask_buf, ..., "新任务名字")`（预填默认名），`g_task_naming` 状态由 `dockui_task_naming_active/finish(bool apply)` 管理；SELECT/点「收起」确认后执行原 `projects_add + apply_project + push SCREEN_PICKAPI`，B 取消。`chat_handle` 在 L/R 切格与 IME 通用分支之前拦截 `dockui_task_naming_active()`。`dockui_edit_close` 里一并清 `g_task_naming`。
+- **项目格 X 归位**：`chat_handle` 的 `if (down & KEY_X)` 开头加 `if (g_tab == 2 && !dockui_ime_active() && !g_more_open && !g_ctx_open) { dockui_keys(g_tab - 1, down); return; }`（页脚原本就写「X 换模型」，以前被消息菜单吃掉）。
+- 教训（再次验证）：`build.py 2>&1 | tail` 退出码取 tail=0，会把编译失败掩盖成"打包通过 + 模拟器跑旧包"！测试编译链必须 `set -o pipefail` 或 `build.py ... | tee log` 后看 PIPESTATUS。

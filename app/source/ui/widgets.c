@@ -496,8 +496,9 @@ void w_hr(float x, float y, float w, RColor c)
 
 void w_panel(const Rect *r, RColor fill, RColor border)
 {
-    r_rect(r, fill);
-    r_frame_rect(r, border, 1);
+    /* 2026-12-27：圆角卡片（半径 6）—— 不再是一块块直角方框 */
+    r_round_rect(r, fill, 6.0f);
+    r_round_frame(r, border, 1.0f, 6.0f);
 }
 
 float w_kv_w(float x, float y, float kw, float w,
@@ -675,6 +676,7 @@ void w_button(const Rect *r, const char *label, int state)
         case W_BTN_DISABLED: fill = w_c(C_SLOT_DIS_BG); border = w_c(C_SLOT_DIS_LN); fg = w_c(C_SLOT_DIS_FG); break;
         /* 危险动作：红底白字。按下时同样走 w_press_shade（压暗一档）。 */
         case W_BTN_DANGER:   fill = w_c(C_SLOT_WARN);    border = w_c(C_SLOT_WARN_DK); fg = w_c(C_SLOT_BG);     break;
+        case W_BTN_SOFT:     fill = w_c(C_SLOT_ACC_LT);  border = w_c(C_SLOT_LINE);    fg = w_c(C_SLOT_ACC_DK); break;
         default:             fill = w_c(C_SLOT_BG);     border = w_c(C_SLOT_ACCENT); fg = w_c(C_SLOT_ACC_DK); break;
     }
 
@@ -709,21 +711,21 @@ void w_button(const Rect *r, const char *label, int state)
         border = mix_col(border, w_c(C_SLOT_ACC_DK), ti);
     }
 
-    r_rect(&b, fill);
-    r_frame_rect(&b, border, 1);
+    r_round_rect(&b, fill, 5.0f);
+    r_round_frame(&b, border, 1.0f, 5.0f);
 
     /* ★ 2026-12-09：底部 1px 暗边 —— 纯软件渲染没有阴影可用，
      *   一条贴着底边的深色线就能让按钮"有厚度"，这是改动最小、
      *   在所有配色下都成立的一招。按下时（t > 0）不画：那一刻
      *   按钮本来就该是"压进去"的样子，再加深会显得脏。 */
     if (t < 0.5f)
-        r_hline(b.x + 1.0f, b.y + b.h - 1.0f, b.w - 2.0f,
+        r_hline(b.x + 4.0f, b.y + b.h - 1.0f, b.w - 8.0f,
                 mix_col(border, w_c(C_SLOT_FG), 40));
 
     /* 选中态再加一圈内描边，在 3DS 的小屏上比换色更容易看出焦点。
      * 按下时省掉它：两道边框叠着看会以为按钮变厚了。 */
     if (!pressed && (state & ~W_BTN_PRESSED) == W_BTN_SELECTED)
-        r_frame_rect(&(Rect){ b.x + 2, b.y + 2, b.w - 4, b.h - 4, b.z }, w_c(C_SLOT_BG), 1);
+        r_round_frame(&(Rect){ b.x + 2, b.y + 2, b.w - 4, b.h - 4, b.z }, w_c(C_SLOT_BG), 1.0f, 4.0f);
 
     note_overflow(label, b.w - 6);
     int tw = text_width(label);

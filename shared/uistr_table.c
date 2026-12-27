@@ -179,7 +179,7 @@ static const char *const g_zh[] = {
     "识别中",  /* S0164 */
     "录 %ds",  /* S0165 */
     "正听…%s %d.%ds 松 ZL",  /* S0166 */
-    "语音 ZL",  /* S0167 */
+    "按住ZL说话",  /* S0167 */
     "[ZL]说话 [L]导出 [R]改短语 [←/→]思考",  /* S0168 */
     "[ZL]按住说话·松手识别  [L]导出  [R]改短语",  /* S0169 */
     "[A] 发送  [Y] 键盘  [SELECT] 短语  [ZL] 说话",  /* S0170 */
@@ -968,14 +968,14 @@ static const char *const g_zh[] = {
     "先去「配置 API」加一套，再回来",  /* S0953 */
     "「%s」→ %s / %s",  /* S0954 */
     "没选上：这条可能刚被删了",  /* S0955 */
-    "[←→] 切下屏格子 · [↑↓] 选这一格的行",  /* S0956 */
+    "[L/R] 切格 · [↑↓] 选行 · [←→] 改值",  /* S0956 */
     "[摇杆] 上下推 · 滚上屏对话",  /* S0957 */
     "[Y] 发送消息 · [A] 改文字",  /* S0958 */
     "[ZL] 按住说话 · 松手自动识别",  /* S0959 */
     "[SELECT] 换个常用短语",  /* S0960 */
     "[B] 返回 · [X] 操作菜单",  /* S0961 */
-    "[L/R] 也能切格子 · 和十字键一样",  /* S0962 */
-    "[←→] 切格  [↑↓] 选行  [A] 动作  [B] 返回",  /* S0963 */
+    "[ZL] 按住说话 · 松手识别",  /* S0962 */
+    "[L/R] 切格  [↑↓] 选行  [A] 动作  [B] 返回",  /* S0963 */
     "检查更新",  /* S0964 */
     "稍后",  /* S0965 */
     "下载并安装",  /* S0966 */
@@ -1069,6 +1069,9 @@ static const char *const g_zh[] = {
     "翻译插件：已启用",  /* S1054 */
     "翻译插件：未启用",  /* S1055 */
     "已保存",  /* S1056 */
+    "动作名「%s」不在动作表里，没有执行。只能用 AGENT.md §2 列出的动作名。",  /* S1057 */
+    "不认识的动作「%s」，已跳过",  /* S1058 */
+    "键盘已收起（再按 B 离开对话）",  /* S1059 */
 };
 
 static const char *const g_en[] = {
@@ -1238,7 +1241,7 @@ static const char *const g_en[] = {
     "Listening",  /* S0164 */
     "Rec %ds",  /* S0165 */
     "Listening… %s %d.%ds release ZL",  /* S0166 */
-    "Voice ZL",  /* S0167 */
+    "Hold ZL to talk",  /* S0167 */
     "[ZL] Talk [L] Export [R] Phrases [<->] Think",  /* S0168 */
     "[ZL] Hold to talk, release to recognise  [L] Export  [R] Phrases",  /* S0169 */
     "[A] Send  [Y] Keyboard  [SELECT] Phrase  [ZL] Talk",  /* S0170 */
@@ -2027,14 +2030,14 @@ static const char *const g_en[] = {
     "Add one under \"Configure API\" first",  /* S0953 */
     "\"%s\" -> %s / %s",  /* S0954 */
     "Not applied — that entry may have just been deleted",  /* S0955 */
-    "[D-pad L/R] Switch tab; [Up/Down] Move row",  /* S0956 */
+    "[L/R] Tab; [Up/Dn] Row; [<->] Value",  /* S0956 */
     "[Stick] Push up/down to scroll the chat",  /* S0957 */
     "[Y] Send message; [A] Edit text",  /* S0958 */
     "[ZL] Hold to talk; release to transcribe",  /* S0959 */
     "[SELECT] Switch to next phrase",  /* S0960 */
     "B back   X actions",  /* S0961 */
-    "[L/R] Also switch tabs, same as D-pad",  /* S0962 */
-    "[←→] Tab  [↑↓] Row  [A] Toggle  [B] Back",  /* S0963 */
+    "[ZL] Hold to talk, release to send",  /* S0962 */
+    "[L/R] Tab  [Up/Dn] Row  [A] Toggle  [B] Back",  /* S0963 */
     "Check for updates",  /* S0964 */
     "Later",  /* S0965 */
     "Download & install",  /* S0966 */
@@ -2128,6 +2131,9 @@ static const char *const g_en[] = {
     "Translate plugin: active",  /* S1054 */
     "Translate plugin: inactive",  /* S1055 */
     "Saved",  /* S1056 */
+    "The action name '%s' is not in the action table, so nothing ran. Use only the action names listed in AGENT.md section 2.",  /* S1057 */
+    "Unknown action '%s'; skipped",  /* S1058 */
+    "Keyboard closed (press B again to leave chat)",  /* S1059 */
 };
 
 /* 供 uistr.c 用（数组本体是 static，只有这几个能出去） */

@@ -290,10 +290,19 @@ static char g_key_moark[ASR_KEY_MAX];   /* 模力方舟（国内默认那家） 
  * 它们不是可以互相顶替的"两把 Key"，缺一个都换不出 access_token。 */
 static char     g_key_baidu[ASR_KEY_MAX];
 static char     g_secret_baidu[ASR_KEY_MAX];
+/* ★ 2026-12-27：百度**默认走 http**（见 baidu_transcribe 里的实测注释）。
+ *   asr.txt 写 `baidu_https=1` 可切回 https。 */
+static bool     g_baidu_https;
 /* access_token 缓存（30 天有效）。缓存起来是因为每按一次 ZL 都多一个
- * 往返去换 token，在 3DS 上就是白等 0.3~1 秒。 */
+ * 往返去换 token，在 3DS 上就是白等 0.3~1 秒。
+ *
+ * ★ 2026-12-27：deadline 改成 u64 并落盘（baidu_token.txt）——
+ *   原来用 unsigned（32 位）存 osGetTime() 毫秒，29 天的有效期一旦跨过
+ *   2^32 回绕，比较就会判错（表现为偶尔莫名其妙又重新换 token）。
+ *   落盘则让"重启 App 后的第一句话"也不必再换一次 token（省一次握手）。 */
 static char     g_btok[192];
-static unsigned g_btok_deadline;        /* 到期时刻（osGetTime 毫秒，0 = 没有） */
+static u64      g_btok_deadline;        /* 到期时刻（osGetTime 毫秒，0 = 没有） */
+#define BAIDU_TOK_PATH "sdmc:/3ds/aiconsole/baidu_token.txt"
 
 /* ---- 请求体缓冲 ----
  * 容量必须按 **VOICE_CAP_BYTES（满 5 秒录音）** 算，不能拍脑袋给几 KB：
@@ -331,6 +340,7 @@ void asr_reset(void)
     g_key_moark[0] = '\0';
     g_key_baidu[0] = '\0';
     g_secret_baidu[0] = '\0';
+    g_baidu_https = false;
     /* ★ 2026-12-04：百度凭据**预填内置值**。这是"开放"的那一半 ——
      * 不写 asr.txt 也能按住 ZL 说话。
      * 为什么填在这里而不是在补 Key 那支：百度的鉴权是"AK+SK 换 token"，
@@ -586,6 +596,10 @@ bool asr_load_file(const char *path)
             snprintf(g_key_baidu, sizeof g_key_baidu, "%s", val);
         else if (strcmp(p, "secret_baidu") == 0)
             snprintf(g_secret_baidu, sizeof g_secret_baidu, "%s", val);
+        /* 百度走 https（默认 http：http 端点回 keep-alive，连接能复用）。 */
+        else if (strcmp(p, "baidu_https") == 0)
+            g_baidu_https = (val[0] == '1' || val[0] == 'y' || val[0] == 'Y' ||
+                             val[0] == 't' || val[0] == 'T');
         /* 别的键一律忽略：这个文件是给人手敲的，
          * 写坏一行不该让整个语音功能跟着哑掉。 */
     }
@@ -963,7 +977,26 @@ static bool baidu_token(char *err, size_t cap)
     long   http;
     long   secs = 2592000;
 
-    if (g_btok[0] && g_btok_deadline && (unsigned)osGetTime() < g_btok_deadline)
+    if (!g_btok[0]) {
+        /* 内存里没有 → 先看上次落盘的那把（重启后第一句话也能省一次换 token） */
+        FILE *tf = fopen(BAIDU_TOK_PATH, "r");
+        if (tf) {
+            char tb[192];
+            char db[32];
+            if (fgets(tb, sizeof tb, tf) && fgets(db, sizeof db, tf)) {
+                size_t n = strlen(tb);
+                unsigned long long dl = strtoull(db, NULL, 10);
+                while (n && (tb[n - 1] == '\n' || tb[n - 1] == '\r'))
+                    tb[--n] = '\0';
+                if (n > 0 && dl && osGetTime() < (u64)dl) {
+                    snprintf(g_btok, sizeof g_btok, "%s", tb);
+                    g_btok_deadline = (u64)dl;
+                }
+            }
+            fclose(tf);
+        }
+    }
+    if (g_btok[0] && g_btok_deadline && osGetTime() < g_btok_deadline)
         return true;
 
     snprintf(url, sizeof url,
@@ -1002,7 +1035,15 @@ static bool baidu_token(char *err, size_t cap)
         secs = atol(ex);
     if (secs > 3600)
         secs -= 3600;                       /* 提前一小时过期，别卡边界 */
-    g_btok_deadline = (unsigned)osGetTime() + (unsigned)(secs * 1000);
+    g_btok_deadline = osGetTime() + (u64)secs * 1000ULL;
+    {
+        FILE *tf = fopen(BAIDU_TOK_PATH, "w");
+        if (tf) {
+            fprintf(tf, "%s\n%llu\n", g_btok,
+                    (unsigned long long)g_btok_deadline);
+            fclose(tf);
+        }
+    }
     return true;
 }
 
@@ -1050,9 +1091,29 @@ static void baidu_transcribe(const AsrDef *d, const void *pcm, size_t bytes,
      *   挪进 Content-Type（`audio/wav;rate=16000`）之后，
      *   同一个假 token 立刻变成 `err_no=3302 token 无效` ——
      *   也就是"参数全对，只差鉴权"。这条是拿真服务器试出来的，不是猜的。 */
+    /* ★★ 2026-12-27：**走 http 而不是 https** —— 这是语音延迟最大的一块。
+     *
+     *   实测（同一天、同一把 AK/SK、同一个 wav）：
+     *     https://vop.baidu.com/server_api  回 `Connection: close`
+     *     http://vop.baidu.com/server_api   回 `Connection: keep-alive`，
+     *       连续三次请求：0.30s → 0.20s → 0.12s（socket 真的被复用）
+     *
+     *   为什么这很要命：https 端每次都关连接，`req.persist = true` 的连接池
+     *   对它形同虚设 —— 每说一句话都要重走 DNS + TCP + TLS(1.2) 握手。
+     *   在 3DS 的 ARM11 上 mbedtls 握手是**秒级**的，真机旧日志里
+     *   42KB 与 166KB 的请求耗时都是 ~5.3 秒（几乎与音频大小无关），
+     *   就是这笔固定开销。换成 http 之后第二句起没有握手没有 DNS，
+     *   只剩上传 + 百度处理。
+     *
+     *   代价：音频与 token 在公网是明文（Wi-Fi 链路本身仍是 WPA 加密）。
+     *   想要 https 的安全边界，在 asr.txt 写 `baidu_https=1` 即可切回。
+     *   ⚠️ 不要在 asr_url_of(d) 和这里改出两个不一致的地址：
+     *      `asr_url_of(d)` 仍是编译期常量里的 https 那条。 */
     snprintf(url, sizeof url,
              "%s?cuid=aiconsole3ds&token=%s&dev_pid=1537&len=%u",
-             asr_url_of(d), g_btok, (unsigned)wlen);
+             g_baidu_https ? asr_url_of(d)
+                           : "http://vop.baidu.com/server_api",
+             g_btok, (unsigned)wlen);
 
     memset(&req, 0, sizeof req);
     req.url          = url;

@@ -319,7 +319,9 @@ some networks) → the built-in SiliconFlow key (works with zero setup, stopgap 
 ### One command
 
 ```bash
-python tools/build.py
+# Built-in Luma plugins are embedded into the binary — build them first:/nmake -C plugin/translate
+make -C plugin/agent
+python tools/build.py          # 3dsx (add "cia" for the .cia bundle)
 ```
 
 Output: `app/AIConsole.3dsx`, `app/AIConsole.elf`

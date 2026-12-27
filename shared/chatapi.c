@@ -722,6 +722,24 @@ static const char DEMO_ACTION_BODY[] =
     "  3. 你亲手点了\"允许\"\n"
     "  4. 这次决定记进了 action.log\n";
 
+/* ★ 2026-12-27：演示"动作名不在表里"的触发词。
+ * 与其它词表**不重叠**，且必须是显式的一句话 —— 这是要验的异常路径，
+ * 不能让正常演示意外走到（见 demo_answer 里那段说明）。 */
+static const char *demo_unknown_action_trigger(const char *user_text)
+{
+    static const char *const WORDS[] = {
+        "错误动作", "不认识的动作", "假动作",
+    };
+
+    if (!user_text || !*user_text)
+        return NULL;
+
+    for (size_t i = 0; i < sizeof WORDS / sizeof *WORDS; ++i)
+        if (strstr(user_text, WORDS[i]))
+            return WORDS[i];
+    return NULL;
+}
+
 /* 演示的"提问"触发词。与动作词表**不重叠**：提问是问用户，
  * 动作是动系统，混在一起会让演示看起来像"问一句就把文件写了"。 */
 static bool demo_ask_trigger(const char *user_text)
@@ -981,6 +999,25 @@ static bool demo_answer(const char *user_text, const ChatCtx *ctx,
     if (demo_ask_trigger(user_text)) {
         if (!demo_ask_append(dst, cap)) {
             /* 放不下就不放，绝不送半截标记。 */
+        }
+    } else if (demo_unknown_action_trigger(user_text)) {
+        /* ★★ 2026-12-27：演示"模型编了一个不存在的动作名"。
+         *
+         *   为什么这条要进离线剧本：0.99.31 之前，这种情况下对话屏会推一张
+         *   只有「返回」的确认屏，按下去 `app_pop()` —— 不回灌结果、不续跑，
+         *   整条多步链就断在那里（用户报的大 bug）。真模型能触发它，但
+         *   "真模型碰巧写错一个名字"是不能当回归用例的，所以在这里造一个
+         *   稳定可复现的输入。
+         *
+         *   验收判据（见 azahar_test.py 的 UA 趟）：status 里要有
+         *   `action: unknown 'file.apend' -> inline notice + continue`，
+         *   且**没有** `SCREEN_CONFIRM` 的推送记录，且随后出现 auto: continue。 */
+        size_t used = strlen(dst);
+
+        if (used + 140 < cap) {
+            snprintf(dst + used, cap - used,
+                     "\n[[ACT:file.apend name=agent_demo.txt]]"
+                     "（这里本该是动作正文）[[/ACT]]");
         }
     } else if (demo_action_trigger(user_text)) {
         char fname[64];

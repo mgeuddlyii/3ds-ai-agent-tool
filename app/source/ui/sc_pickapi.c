@@ -11,7 +11,7 @@
  * 一个真正的列表页能一次说清三件事：有几套、分别是什么、我现在选的是哪套。
  *
  * ── 数据来源 ──
- * 只列 **keystore 里真的有 Key** 的条目（`e->key[0]` 非空）。
+ * 列 keystore 里真有 Key 的条目 + 已登录的豆包（豆包用 Cookie 登录态，不用 Key）。
  * 没有 Key 的条目选了也发不出请求，列出来只会让人白点一次。
  *
  * ── 进入方式 ──
@@ -36,33 +36,6 @@
 
 static int g_sel;
 
-/* 有 Key 的条目数。与 sc_dock.c 的 api_ready_count() 同一条判据 ——
- * 两处不一致会出现"这里能选、那边说没配"的鬼故事。 */
-static int ready_count(void)
-{
-    int n = 0;
-
-    for (int i = 0; i < keystore_count(); ++i) {
-        const KeyEntry *e = keystore_at(i);
-        if (e && e->key[0])
-            ++n;
-    }
-    return n;
-}
-
-static const KeyEntry *ready_at(int k)
-{
-    for (int i = 0; i < keystore_count(); ++i) {
-        const KeyEntry *e = keystore_at(i);
-        if (e && e->key[0]) {
-            if (k == 0)
-                return e;
-            --k;
-        }
-    }
-    return NULL;
-}
-
 /* ------------------------------------------------------------------ 绘制 */
 
 static void pick_enter(void)
@@ -75,7 +48,7 @@ static void render_top(void)
 {
     w_top_header(S(S0951), "");     /* 「选 API」 */
 
-    if (ready_count() == 0) {
+    if (dockui_api_ready_count() == 0) {
         w_wrap((float)W_TOP_MARGIN, 40.0f, (float)W_TOP_USABLE,
                S(S0952), w_c(C_SLOT_FG), TEXT_LINE_H);
         w_wrap((float)W_TOP_MARGIN, 66.0f, (float)W_TOP_USABLE,
@@ -84,7 +57,7 @@ static void render_top(void)
     }
 
     for (int i = 0; i < PICK_VIS; ++i) {
-        const KeyEntry *e = ready_at(i);
+        const KeyEntry *e = dockui_api_ready_at(i);
         char line[80];
 
         if (!e)
@@ -113,7 +86,7 @@ static void render_bottom(void)
 
 static void pick_handle(u32 down, u32 held)
 {
-    int n = ready_count();
+    int n = dockui_api_ready_count();
 
     (void)held;
 

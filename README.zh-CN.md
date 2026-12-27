@@ -302,7 +302,10 @@ key_moark=你的令牌
 ### 一条命令
 
 ```bash
-python tools/build.py
+# 两个内置 Luma 插件会嵌进程序，必须先各自 make 出 .3gx：
+make -C plugin/translate
+make -C plugin/agent
+python tools/build.py          # 出 3dsx；要 CIA 加参数 cia
 ```
 
 产物：`app/AIConsole.3dsx`、`app/AIConsole.elf`

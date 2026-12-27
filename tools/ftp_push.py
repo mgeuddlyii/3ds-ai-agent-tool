@@ -96,7 +96,9 @@ def main():
         s.close()
 
     ftp = ftplib.FTP()
-    ftp.connect(host, port, timeout=10)
+    # 3DS Wi-Fi 偶发停顿超过 10 秒：timeout=10 曾在 2.3MB 处把大文件传断，
+    # 留下半截 .3dsx。放宽到 30 秒并加大块到 32KB（实测 ~170KB/s 稳定传完）。
+    ftp.connect(host, port, timeout=30)
     try:
         print("登录：", ftp.login())
         ftp.set_pasv(True)
@@ -114,7 +116,7 @@ def main():
             size = local_size(src)
             print("\n-> %s (%d 字节) => %s" % (name, size, dst))
             with open(src, "rb") as fh:
-                ftp.storbinary("STOR " + dst, fh, blocksize=8192)
+                ftp.storbinary("STOR " + dst, fh, blocksize=32768)
 
             got = remote_size(ftp, dst)
             if got is None:

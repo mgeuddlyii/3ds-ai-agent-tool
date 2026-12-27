@@ -20,6 +20,7 @@
  */
 #include <3ds.h>
 #include <string.h>
+#include <math.h>
 
 #include "render.h"
 #include "font.h"
@@ -379,6 +380,107 @@ void r_rect(const Rect *r, RColor c)
                     p += 3;
                 }
             }
+        }
+    }
+}
+
+/* 圆角填充：逐行求内缩量，每行仍走 r_rect（裁剪/偏移/旋转后端全继承）。 */
+void r_round_rect(const Rect *r, RColor c, float radius)
+{
+    int x0, y0, w, h, row;
+
+    if (radius <= 0.5f || r->w < 2.0f * radius || r->h < 2.0f * radius) {
+        r_rect(r, c);
+        return;
+    }
+    x0 = (int)floorf(r->x + 0.5f);
+    y0 = (int)floorf(r->y + 0.5f);
+    w  = (int)ceilf(r->w - 0.5f);
+    h  = (int)ceilf(r->h - 0.5f);
+    if (w <= 0 || h <= 0)
+        return;
+    for (row = 0; row < h; ++row) {
+        float d = (float)row + 0.5f;
+        float inset = 0.0f;
+        int   ix;
+
+        if (d > (float)h - d)
+            d = (float)h - d;
+        if (d < radius) {
+            float dy = radius - d;
+            inset = radius - sqrtf(radius * radius - dy * dy);
+        }
+        ix = (int)floorf(inset + 0.5f);
+        if (ix * 2 >= w)
+            continue;
+        r_rect(&(Rect){ (float)(x0 + ix), (float)(y0 + row),
+                        (float)(w - 2 * ix), 1.0f, r->z }, c);
+    }
+}
+
+/* 圆角描边：按行画左右两条带；顶/底圆角段整行铺满。 */
+void r_round_frame(const Rect *r, RColor c, float thickness, float radius)
+{
+    int x0, y0, w, h, t, row;
+
+    if (thickness <= 0.0f)
+        return;
+    if (radius <= 0.5f || r->w < 2.0f * radius || r->h < 2.0f * radius) {
+        r_frame_rect(r, c, thickness);
+        return;
+    }
+    t = (int)(thickness + 0.5f);
+    if (t < 1) t = 1;
+    x0 = (int)floorf(r->x + 0.5f);
+    y0 = (int)floorf(r->y + 0.5f);
+    w  = (int)ceilf(r->w - 0.5f);
+    h  = (int)ceilf(r->h - 0.5f);
+    if (w <= 0 || h <= 0)
+        return;
+    if (t * 2 >= w || t * 2 >= h) {
+        r_round_rect(r, c, radius);
+        return;
+    }
+    for (row = 0; row < h; ++row) {
+        float d = (float)row + 0.5f;
+        float inset, inner_in = 0.0f;
+        int   io, ii, l, rr;
+
+        if (d > (float)h - d)
+            d = (float)h - d;
+        if (d < radius) {
+            float dy = radius - d;
+            inset = radius - sqrtf(radius * radius - dy * dy);
+        } else {
+            inset = 0.0f;
+        }
+        io = (int)floorf(inset + 0.5f);
+        l  = x0 + io;
+        rr = x0 + w - io;
+        if (l >= rr) continue;
+
+        /* 内部矩形（缩进 t）这一行是否还在？不在 → 整行都是边。 */
+        if (row >= t && row < h - t) {
+            float d2 = (float)(row - t) + 0.5f;
+            float hh = (float)(h - 2 * t);
+            float rr2 = radius - (float)t;
+            float in2;
+            if (rr2 < 0.0f) rr2 = 0.0f;
+            if (d2 > hh - d2) d2 = hh - d2;
+            if (d2 < rr2 && rr2 > 0.5f) {
+                float dy2 = rr2 - d2;
+                in2 = rr2 - sqrtf(rr2 * rr2 - dy2 * dy2);
+            } else {
+                in2 = 0.0f;
+            }
+            ii = (int)floorf(in2 + 0.5f);
+            r_rect(&(Rect){ (float)l, (float)(y0 + row),
+                            (float)t, 1.0f, r->z }, c);
+            r_rect(&(Rect){ (float)(x0 + w - t - ii), (float)(y0 + row),
+                            (float)(t + ii), 1.0f, r->z }, c);
+        } else {
+            r_rect(&(Rect){ (float)l, (float)(y0 + row),
+                            (float)(rr - l), 1.0f, r->z }, c);
         }
     }
 }

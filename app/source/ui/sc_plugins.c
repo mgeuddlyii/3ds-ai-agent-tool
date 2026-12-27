@@ -72,6 +72,7 @@ static bool     g_cfg_bdet;      /* 设置页从内置详情进来（B 回 PM_BD
 static int      g_edit_row = -1;
 static char     g_ebuf[720];     /* 编辑缓冲（提交后才写回字段/文件） */
 static char     g_a_model[64], g_a_base[160], g_a_task[700];
+static int      g_a_boot = 1;   /* 开机自启动：开=铺 default.3gx；关=删掉不挂载 */
 
 /* ---- 子页状态 -------------------------------------------------------- */
 #define PM_LIST    0
@@ -81,7 +82,7 @@ static char     g_a_model[64], g_a_base[160], g_a_task[700];
 #define PM_INSTALL 4
 #define PM_BDET    5   /* 内置插件详情（AI操控员 / 翻译插件） */
 #define PM_ACFG    6   /* AI 操控员设置（agent.ini + agent_task.txt） */
-#define ACFG_ROWS  3
+#define ACFG_ROWS  4
 
 #define DETAIL_ROWS 4
 /* 9 行：用哪把 Key / 模型 / 显示屏 / 位置 / 宽度 / 高度 / 背板深浅 /
@@ -138,15 +139,16 @@ static const char *const k_help[] = {
 };
 
 static const char *const k_help_agent[] = {
-    "快捷键 L+R+SELECT 开关 AI 操控（全局）。",
+    "热键（默认 L+R+SELECT，agent.ini 的 hotkey= 可改）",
+    "随时呼出/收起面板，遮满整个下屏。",
+    "面板：↑↓选择  A切换  B关闭。",
+    "  AI 操控 开/关：收起面板后真的开始跑。",
+    "  展示上屏：面板里缩略显示当前上屏。",
+    "  操作下屏 开/关：关掉后 AI 只看不按。",
     "每步：截上下屏 → 视觉模型 → 注入按键。",
-    "",
-    "任务文本、模型、接口都在「设置」里改。",
-    "设置存在 agent.ini / agent_task.txt，",
-    "和翻译插件的 plugin.ini 完全分开。",
-    "",
-    "模型回 done:true 时自动停止。",
-    "日志：3ds/aiconsole/agent.log",
+    "任务/模型/接口/开机自启动都在「设置」里改。",
+    "设置存在 agent.ini / agent_task.txt。",
+    "模型回 done:true 时自动停止。日志：agent.log",
     NULL,
 };
 
@@ -598,6 +600,7 @@ static void agent_cfg_load(void)
 
     snprintf(g_a_model, sizeof g_a_model, "deepseek-flash");
     snprintf(g_a_base,  sizeof g_a_base,  "https://api.deepseek.com");
+    g_a_boot = 1;
     f = fopen(AGENT_INI, "r");
     if (f) {
         while (fgets(line, sizeof line, f)) {
@@ -616,6 +619,8 @@ static void agent_cfg_load(void)
                 snprintf(g_a_model, sizeof g_a_model, "%s", eq + 1);
             else if (!strcmp(s, "base") && eq[1])
                 snprintf(g_a_base, sizeof g_a_base, "%s", eq + 1);
+            else if (!strcmp(s, "autostart"))
+                g_a_boot = (eq[1] != '0');
         }
         fclose(f);
     }
@@ -642,6 +647,7 @@ static void agent_cfg_save(void)
         fprintf(f, "# AI 操控员设置（在 更多→插件→AI 操控员→设置 里改）\n");
         fprintf(f, "model=%s\n", g_a_model);
         fprintf(f, "base=%s\n", g_a_base);
+        fprintf(f, "autostart=%d\n", g_a_boot);
         fclose(f);
     }
     f = fopen(AGENT_TASK, "wb");
@@ -652,7 +658,26 @@ static void agent_cfg_save(void)
     }
     snprintf(g_msg, sizeof g_msg, "%s", S(S1056));
     app_status_set("%s", g_msg);
-    app_note("plugins: saved agent.ini model=%s base=%s", g_a_model, g_a_base);
+    app_note("plugins: saved agent.ini model=%s base=%s autostart=%d",
+             g_a_model, g_a_base, g_a_boot);
+}
+
+/* ★ 2026-12-27：开机自启动。开 = 把内置 agent.3gx 铺到 luma/plugins/default.3gx
+ * （Luma 每个 title 启动都挂它）并开加载器；关 = 删掉 default.3gx，
+ * 以后开机/进游戏都不会再挂载这个插件（AIConsole 里内嵌着文件，随时可再开）。
+ * 与插件详情页的「全局启用」是同一个文件开关，这里只是把它搬到设置页里。 */
+static void agent_boot_apply(void)
+{
+    if (g_a_boot) {
+        if (g_def_kind != 1)
+            install_builtin(0);
+        else if (luma_loader_read() == 0)
+            luma_loader_write(1);
+    } else if (g_def_kind == 1) {
+        if (remove(AGENT_PATH) == 0)
+            scan_plugins();
+    }
+    app_note("plugins: agent autostart=%d def_kind=%d", g_a_boot, g_def_kind);
 }
 
 /* ---- plugin.ini 读写（翻译插件的设置；与 AI 操控员的 agent.ini 分开）----
@@ -981,17 +1006,19 @@ static void render_bdetail(float x, float w, float y)
 
 static void render_acfg(float x, float w, float y)
 {
-    char        b[3][128];
-    const char *rows[3];
+    char        b[4][128];
+    const char *rows[4];
 
     snprintf(b[0], sizeof b[0], "模型   %s", g_a_model);
     snprintf(b[1], sizeof b[1], "接口   %.40s", g_a_base);
     snprintf(b[2], sizeof b[2], "任务   %.36s", g_a_task[0] ? g_a_task : "(空)");
+    snprintf(b[3], sizeof b[3], "开机自启动   %s", g_a_boot ? "开" : "关");
     rows[0] = b[0];
     rows[1] = b[1];
     rows[2] = b[2];
+    rows[3] = b[3];
 
-    y = w_line(x, y, w, "A 改，B 返回（改完即保存）", w_c(C_SLOT_MUTED));
+    y = w_line(x, y, w, "A 改/切，B 返回（改完即保存）", w_c(C_SLOT_MUTED));
     y += 6.0f;
     for (int i = 0; i < ACFG_ROWS; ++i)
         y = card(x, y, w, rows[i], i == g_row,
@@ -1183,7 +1210,16 @@ static void handle_acfg(u32 down)
 {
     if (down & KEY_UP)   { if (g_row > 0) --g_row; return; }
     if (down & KEY_DOWN) { if (g_row + 1 < ACFG_ROWS) ++g_row; return; }
-    if (down & KEY_A)    aedit_begin(g_row);
+    if (down & KEY_A) {
+        if (g_row == 3) {              /* 开机自启动：A 直接切换，不弹键盘 */
+            g_a_boot = !g_a_boot;
+            agent_boot_apply();
+            agent_cfg_save();
+            app_status_set("开机自启动：%s", g_a_boot ? "开" : "关");
+            return;
+        }
+        aedit_begin(g_row);
+    }
 }
 
 static void handle_cfg(u32 down)

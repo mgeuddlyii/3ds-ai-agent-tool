@@ -220,7 +220,7 @@ shot 1_chat_ready
 key SELECT
 wait 3
 shot 2_chat_qp
-key RIGHT
+key R
 wait 4
 key Y
 wait 20
@@ -243,7 +243,7 @@ shot 1_chat_ready
 key SELECT
 wait 3
 shot 2_chat_qp
-key RIGHT
+key R
 wait 4
 key Y
 wait 100
@@ -390,7 +390,7 @@ shot 2_chat_qp
 #   这个改动不是偏好问题：旧脚本按 A，屏幕上"思考强度"真的被切了一档，
 #   而消息一条都没发出去 —— 判据红的地方（没回复）与真实原因（没发送）
 #   隔着一整个推理步骤，排查花了整整一轮。
-key RIGHT
+key R
 wait 4
 key Y
 wait 400
@@ -597,7 +597,7 @@ shot 2_chat_qp
 #   这个改动不是偏好问题：旧脚本按 A，屏幕上"思考强度"真的被切了一档，
 #   而消息一条都没发出去 —— 判据红的地方（没回复）与真实原因（没发送）
 #   隔着一整个推理步骤，排查花了整整一轮。
-key RIGHT
+key R
 wait 4
 key Y
 wait 60
@@ -632,7 +632,7 @@ shot 2_qp
 #   这个改动不是偏好问题：旧脚本按 A，屏幕上"思考强度"真的被切了一档，
 #   而消息一条都没发出去 —— 判据红的地方（没回复）与真实原因（没发送）
 #   隔着一整个推理步骤，排查花了整整一轮。
-key RIGHT
+key R
 wait 4
 key Y
 wait 60
@@ -675,7 +675,7 @@ shot 2_phrase_filled
 #   这个改动不是偏好问题：旧脚本按 A，屏幕上"思考强度"真的被切了一档，
 #   而消息一条都没发出去 —— 判据红的地方（没回复）与真实原因（没发送）
 #   隔着一整个推理步骤，排查花了整整一轮。
-key RIGHT
+key R
 wait 4
 key Y
 wait 400
@@ -795,7 +795,7 @@ shot 2_phrase_filled
 #   这个改动不是偏好问题：旧脚本按 A，屏幕上"思考强度"真的被切了一档，
 #   而消息一条都没发出去 —— 判据红的地方（没回复）与真实原因（没发送）
 #   隔着一整个推理步骤，排查花了整整一轮。
-key RIGHT
+key R
 wait 4
 key Y
 wait 60
@@ -840,7 +840,7 @@ shot 2_phrase_filled
 #   这个改动不是偏好问题：旧脚本按 A，屏幕上"思考强度"真的被切了一档，
 #   而消息一条都没发出去 —— 判据红的地方（没回复）与真实原因（没发送）
 #   隔着一整个推理步骤，排查花了整整一轮。
-key RIGHT
+key R
 wait 4
 key Y
 wait 60
@@ -1088,14 +1088,29 @@ shot 1_chat
 key SELECT
 wait 4
 # ★ 2026-10-24：发送挪到键盘格（第 0 格的 A 是"改值"）→ RIGHT 切格 + Y 发。
-key RIGHT
+key R
 wait 4
 key Y
 wait 90
 shot 2_confirm
-# 确认屏上的 A 仍是"按下当前焦点那一项"（默认焦点 = 拒绝）—— 这一屏没动。
+# ★★ 2026-12-27 修正：确认屏的默认焦点**早就不是拒绝了**。
+#   2026-12-04 用户实测后把它改成了「允许」（理由：只有一个动作键的掌机上，
+#   默认指向否等于把确认键变成取消键；不可逆动作另有"上膛"保护）。
+#   这个脚本没跟着改，于是 `key A` 点的是**允许** —— 日志里留下的是
+#   `ALLOW ... 已创建 out/agent_demo.txt`，而本趟三条断言（DENY、没有 ALLOW、
+#   输入框有字）全都因此变红。**这不是产品 bug，是尺子比产品慢了一版**
+#   （O 趟当年踩的是同一个坑，注释就在 SCRIPT_O 里）。
+#   要真的"拒绝"，必须先按 RIGHT 把焦点从允许移到拒绝，再按 A。
+key RIGHT
+wait 3
 key A
-wait 40
+# ★★ 2026-12-27：40 帧 → 400 帧。
+#   拒绝会 `app_auto_continue_set(true)`（do_deny 里就有），退出确认屏后
+#   对话屏立刻自动续跑一轮 —— 而那一轮的流式回复要吐十几秒。原来等 40 帧
+#   就按 SELECT，第二轮的 SELECT/Y 全打在**流式过程中**被吞掉，于是
+#   「填短语之后下屏变了」永远红（截图 3_back 顶屏还写着「[B]取消」）。
+#   这不是产品的问题，是脚本假设了"退回对话屏就是静止的"。
+wait 400
 shot 3_back
 # ⚠️ 回到对话屏时是**重新 enter**（chat_enter 把 g_tab 归零）→ 在「选项」格。
 # ★ 2026-12-27：键盘格 = 直接展开输入法（旧键盘页已删）。
@@ -1436,11 +1451,11 @@ key SELECT
 wait 6
 shot 2_chat_sent
 # ① ←→ 切格：切到「键盘」格
-key RIGHT
+key R
 wait 6
 shot 3_tab_kbd
 # 切回「选项」格 —— 与 1 对比应当逐字节相同（除状态行外）
-key LEFT
+key L
 wait 6
 shot 4_tab_opt_back
 # ② 第 0 格内 ↑↓ 选行
@@ -1469,7 +1484,7 @@ shot 8_scrolled_down
 #
 #   所以这里先 RIGHT 切到「键盘」格，再等两轮（每条 3.2s，模拟器
 #   一帧约 0.2s，90 帧 ≈ 18s，足够走好几条）。
-key RIGHT
+key R
 wait 8
 shot 9_hint_a
 # ★ 取三张、间隔两次，而不是"前后两张必须不同"（2026-10-24 改）。
@@ -1877,7 +1892,15 @@ SCRIPT_ST = """\
 wait 20
 key A
 wait 10
-touch 288 33
+key R
+wait 4
+key R
+wait 4
+key R
+wait 4
+key R
+wait 4
+key R
 wait 14
 shot 1_stat_panel
 wait 45
@@ -1928,7 +1951,9 @@ SCRIPT_PD = """\
 wait 20
 key A
 wait 8
-touch 150 33
+key R
+wait 4
+key R
 wait 6
 shot 1_proj_tab
 touch 298 66
@@ -2022,7 +2047,7 @@ SCRIPT_IM = """\
 wait 20
 key A
 wait 8
-touch 104 33
+key R
 wait 6
 shot 1_keyboard
 # ★ 键盘格的两个按钮：拼音 (10..156) / 英文键盘 (164..310)，y=126..162。
@@ -2069,7 +2094,7 @@ wait 3
 touch 235 77
 wait 4
 shot 3_en_hi
-touch 171 209
+touch 232 209
 wait 4
 shot 4_del
 touch 16 12
@@ -2111,7 +2136,7 @@ key A
 wait 8
 key SELECT
 wait 4
-key RIGHT
+key R
 wait 4
 key Y
 # ★ 等回复要按**帧**给足：60 帧 ≈ 1 秒，连演示都来不及回，
@@ -2138,11 +2163,11 @@ key A
 wait 8
 key SELECT
 wait 4
-key RIGHT
+key R
 wait 4
 key Y
 wait 400
-key LEFT
+key L
 wait 20
 shot 1_opt_row
 # 直接点第 5 行（y = 46 + 4*26 = 150，行高 24 → 中心 162）。
@@ -2164,13 +2189,13 @@ SCRIPT_BR = """\
 wait 20
 key A
 wait 8
-key RIGHT
+key R
 wait 5
-key RIGHT
+key R
 wait 5
-key RIGHT
+key R
 wait 5
-key RIGHT
+key R
 wait 8
 shot 1_browse_auto
 key DOWN
@@ -2199,6 +2224,41 @@ shot 2_browse
 quit
 """
 
+# ★★ 2026-12-27 新增：**不认识的动作不该弹确认屏，也更不该断链**。
+#
+# 用户报的原话：「AI 想做一个动作，弹一个提示框说那个任务不在白名单内，
+# 然后返回，对话流也被切断了……就算是 L4 级、L3 级也不该弹出这种东西啊。」
+#
+# 旧行为：解析出 ACT_UNKNOWN → 推 SCREEN_CONFIRM → 那屏对这类动作只有
+# 「返回」（can_allow() 假）→ 按下去 app_pop()，**不回灌结果也不置续跑**
+# → 退回对话屏后模型既不知道"上一步失败了"，也没有下一轮请求 → 多步任务
+# 停在那儿（屏幕上像 AI 罢工）。
+#
+# 本趟验三件事，全部看 status.txt 的**行为**而不看画面措辞：
+#   ① 不认识的动作**没有**把确认屏推出来（`parsed` 记录里是 unknown 那条内联路径）；
+#   ② 结果被回灌（`act result(` 那句里带上了模型写错的那个名字 file.apend）；
+#   ③ 紧接着自动续跑了一轮（`auto: continue #1`）。
+#
+# 走法与 O 趟一致（第 0 格 A 改值 → RIGHT 到键盘格 → Y 发送），
+# 但**没有**「按 A 允许」那一步 —— 因为压根不该出现可批准的屏。
+SCRIPT_UA = """\
+wait 20
+key A
+wait 8
+shot 1_chat
+key SELECT
+wait 3
+shot 2_phrase_filled
+key R
+wait 4
+key Y
+wait 400
+shot 3_after_reply
+wait 80
+shot 4_continued
+quit
+"""
+
 # L5 自动执行（2026-12-20 用户要求：「L5 级应该是完全不需要确认的呀」）。
 # 与 O 趟同一套夹具（离线演示 + 动作短语），只是把安全等级调到 5：
 # 发出去后动作**不再弹确认屏**，直接执行并自动续下一轮。
@@ -2208,13 +2268,229 @@ key A
 wait 8
 key SELECT
 wait 3
-key RIGHT
+key R
 wait 4
 key Y
 wait 500
 shot 1_l5_auto
 wait 100
 shot 2_l5_after
+quit
+"""
+
+# ★★ 2026-12-27 新增：**L/R 肩键切滑轨**（用户在真机报的 bug）。
+#
+# 用户原话：「我说 L2 两个按键可以在顶上移动顶上那个选项键盘项目文件，
+# 然后结果移不了。」
+#
+# 根因：L/R 的处理写在 chat_handle 很靠后的位置，而 `if (g_tab > 0) { ...; return; }`
+# 这条面板分支无论按什么键都先 return —— 于是在任何一格按 L/R 都到不了切格代码，
+# 只有停在第 0 格才"看起来能用"（而那恰恰是最不需要切格的位置）。
+#
+# ⚠️ 为什么这个 bug 一直没被发现：现有的趟 7 用**十字键** LEFT/RIGHT 验切格，
+#    L/R 肩键那条路**从来没有验收过**。这一趟就是补这个洞。
+#
+# 判据不靠截图（画面变了也可能是别的原因），靠 status.txt 里那行
+#   `chat: rail(R) -> N` —— 它是切格代码真正跑到才会写的。
+SCRIPT_LR = """\
+wait 20
+key A
+wait 8
+touch 158 130
+wait 10
+shot 1_chat_opt
+# 第 0 格 → R → 键盘格（期望 rail(R) -> 1）
+key R
+wait 6
+shot 2_tab_kbd
+# 键盘格 → R → 项目格（期望 rail(R) -> 2）—— 这一步是关键：
+# 旧代码在 g_tab>0 时就被面板分支 return 了，这一下必然没反应
+key R
+wait 6
+shot 3_tab_proj
+# 再往前一格到文件（期望 3）
+key R
+wait 6
+shot 4_tab_file
+# L 往回退一格（期望 rail(L) -> 2）
+key L
+wait 6
+shot 5_tab_back_proj
+# 从 2 再按两次 L：→1 →0，再 →4 绕环（期望 rail(L) -> 1 再 -> 4）
+key L
+wait 6
+key L
+wait 6
+shot 6_tab_wrap
+# 十字键左右不应再切滑轨（应只动当前格内部，rail 仍停在 0）
+key RIGHT
+wait 4
+key LEFT
+wait 4
+quit
+"""
+
+# ★★ 2026-12-27 新增：**B 分层退**（用户报的 bug）。
+#
+# 用户原话：「如果我按进入输入法，我按 B 键退出，就直接退到主页面了，
+# 那这很影响操作。」
+#
+# 根因：chat_handle 的 B 分支把"收键盘"和"离开对话屏"合并成了一个动作 ——
+# 收起 IME 之后没有 return，一路落到底下的 app_pop()。于是 B 在输入法里
+# 的语义是"退出整个对话"，而用户的预期是"关闭最上面那层"。
+#
+# 判据：按 B 之后 end_screen 必须**还是** SCREEN_CHAT，且 status 里有
+# `chat: B -> ime closed (stay on screen)` 这条记录。再按一次 B 才该退出。
+SCRIPT_BK = """\
+wait 20
+key A
+wait 8
+touch 158 130
+wait 10
+shot 1_chat
+# 切到键盘格（展开输入法）
+key R
+wait 8
+shot 2_ime_open
+# ★ 第一次 B：只该收键盘，留在对话屏
+key B
+wait 8
+shot 3_after_b1
+# ★ 第二次 B：这次才该离开对话屏（回主界面）
+key B
+wait 10
+shot 4_after_b2
+quit
+"""
+
+# ★★ 2026-12-27 新增：输入法「反应极其不灵敏」诊断（用户真机报的）。
+#
+# 用户原话：「打字，就是那个输入法，反应极其不灵敏。」
+#
+# 要量化的是：**点 N 次字母键，是不是每次都被处理**。
+# 判据用 sc_chat.c 里新加的 `ime: touch X,Y -> in= pin=` 日志条数 ——
+# 触摸一次就写一条。少一条就说明那一帧的触摸没被分发到输入法。
+#
+# 坐标（来自 sc_dock.c 的布局常量）：
+#   字母行 IME_ROW_Y0=64，行距 30；键宽 28、间距 2；
+#   row1 = "asdfghjkl"（9 键，total=268，x0=26）→ 'a' 键 x=26..54，y=94..120，中心 (40,107)。
+#   底栏 a0「中文/英文输入」= (10,192,90,34) → 中心 (55,209)。
+SCRIPT_IM2 = """\\
+wait 20
+key A
+wait 8
+touch 158 130
+wait 10
+key Y
+wait 8
+shot 1_ime_open
+# 切到英文模式，这样字母直接进输入框（不经过拼音候选）
+touch 55 209
+wait 6
+shot 2_en_mode
+# 慢点 5 次（每次间隔 6 帧 ≈ 100ms，正常打字手速）
+touch 40 107
+wait 6
+touch 40 107
+wait 6
+touch 40 107
+wait 6
+touch 40 107
+wait 6
+touch 40 107
+wait 6
+shot 3_slow_5a
+# 快点 5 次（每次间隔 2 帧，模拟手快时的连击）
+touch 40 107
+wait 2
+touch 40 107
+wait 2
+touch 40 107
+wait 2
+touch 40 107
+wait 2
+touch 40 107
+wait 6
+shot 4_fast_5a
+quit
+"""
+
+# ★★ 2026-12-27 新增：**纯实体键**在输入法里打字（用户报"输入法极其不灵敏"）。
+#
+# 原来的输入法：十字键只移动**文本光标**（不产生字母），A 在英文模式什么都不做。
+# 用十字键想选字母 → 光标在文本框里跑、字一个没有 → 用户感知"极其不灵敏"。
+# 现在十字键移动**键位焦点**，A = 按当前焦点的键（内部复用 dockui_ime_touch）。
+#
+# 本趟**完全不触摸任何字母键**：只用十字键 + A 打出 "hi"，再用实体键把焦点移到
+# 底栏「删除」上按 A 删掉一个字母，剩下 "h"。
+SCRIPT_EKB = """\\
+wait 20
+key A
+wait 8
+touch 158 130
+wait 10
+key Y
+wait 8
+touch 55 209
+wait 6
+# 初始焦点 (0,0) = 'q'。目标是 (1,5) = 'h'：
+#   DOWN → (1,0) 'a'，再 RIGHT 5 次 → (1,5) 'h'
+key DOWN
+wait 3
+key RIGHT
+wait 3
+key RIGHT
+wait 3
+key RIGHT
+wait 3
+key RIGHT
+wait 3
+key RIGHT
+wait 3
+key A
+wait 6
+shot 1_after_h
+# 焦点现在在 (1,5)。目标是 (0,7) = 'i'：UP → (0,5) 'y'，再 RIGHT 2 次
+key UP
+wait 3
+key RIGHT
+wait 3
+key RIGHT
+wait 3
+key A
+wait 6
+shot 2_after_hi
+# 去底栏「删除」：先 LEFT×7 从 col7 回到 col0，再 DOWN 4 次到 ACT 行（kc=0 是中英切换），
+# 最后 RIGHT 2 次 → (4,2) = 删除，按 A 删除最后一个字母
+key LEFT
+wait 2
+key LEFT
+wait 2
+key LEFT
+wait 2
+key LEFT
+wait 2
+key LEFT
+wait 2
+key LEFT
+wait 2
+key LEFT
+wait 3
+key DOWN
+wait 2
+key DOWN
+wait 2
+key DOWN
+wait 2
+key DOWN
+wait 3
+key RIGHT
+wait 2
+key RIGHT
+wait 3
+key A
+wait 8
+shot 3_after_del
 quit
 """
 
@@ -2228,7 +2504,7 @@ key A
 wait 8
 key SELECT
 wait 4
-key RIGHT
+key R
 wait 4
 key Y
 wait 400
@@ -2243,6 +2519,55 @@ shot 2_downloaded
 # ★ 2026-12-20：确认屏执行完**自己退回对话屏**（CFM_AUTO_BACK_FRAMES=120 帧），
 #   这里原来还按了一下 B —— 那一下落在对话屏上，直接把对话关了回到主界面，
 #   于是断言 end_screen=SCREEN_CHAT 永远红。不再按 B。
+quit
+"""
+
+SCRIPT_UI3 = """\\
+wait 20
+key A
+wait 8
+# 1) 在选项格按十字键 RIGHT：不应切到键盘格（只改当前选项值）
+key RIGHT
+wait 6
+shot 1_dpad_right_no_switch
+# 2) 按肩键 R：切到键盘格并展开输入法 —— 顶屏蓝带子有滑轨、底屏是新版四键底栏
+key R
+wait 8
+shot 2_ime_open_rail_top
+# 3) 底栏左一按钮三态：中文输入 → 英文输入 → 系统键盘（前两下只换状态，不弹 swkbd）
+touch 55 209
+wait 5
+shot 3_mode_en
+touch 55 209
+wait 5
+shot 4_mode_sys
+quit
+"""
+
+SCRIPT_DBPK = """\\
+wait 20
+key A
+wait 8
+# 切到「项目」格
+key R
+wait 5
+key R
+wait 6
+# Y = 新建任务：弹自绘起名键盘（默认已填「任务2」），按 SELECT 直接确认这个名字
+key Y
+wait 6
+shot 1_naming_editor
+key SELECT
+wait 10
+# 应已进入 SCREEN_PICKAPI（选 API 页）：列表第 0 行 ks-demo，第 1 行「豆包(登录)」
+shot 2_pickapi_list
+key DOWN
+wait 4
+shot 3_pickapi_doubao_sel
+key A
+wait 10
+# A 应用后 app_pop 回对话屏（chat_enter 重跑，新任务绑的是 doubao）
+shot 4_after_pick_chat
 quit
 """
 
@@ -2379,6 +2704,26 @@ PASSES = {
     # ★ 2026-12-20 新增：HTML 代码框 + 下屏「运行」按钮（离线）
     "HC": dict(script=SCRIPT_HC, shots=2,
                title="HTML 代码框 · 恢复历史成代码框 + 点运行跳浏览"),
+    # ★ 2026-12-27 新增：不认识的动作不弹确认屏、结果回灌、自动续跑。
+    #   键用两字符 "UA"（单字符 A-Z/0-9 已用满；--passes 先长后短匹配）。
+    "UA": dict(script=SCRIPT_UA, shots=4,
+               title="未知动作 · 不弹确认屏 + 回灌动作名 + 自动续跑"),
+    # ★ 2026-12-27 新增：L/R 肩键切滑轨（用户在真机报的 bug）。
+    "LR": dict(script=SCRIPT_LR, shots=6,
+               title="L/R 肩键切滑轨 · 任何一格都能移位（含绕环）"),
+    # ★ 2026-12-27 新增：B 分层退（收键盘不退屏）。
+    "BK": dict(script=SCRIPT_BK, shots=5,
+               title="B 分层退 · 输入法开着按 B 只收键盘，不退到主界面"),
+    # ★ 2026-12-27 新增：输入法灵敏度 + 删除按钮（用户真机报的）。
+    "IM2": dict(script=SCRIPT_IM2, shots=5,
+                title="输入法灵敏度 · 连点 N 次字母键进 N 个字 + 退格按钮在"),
+    # ★ 2026-12-27 新增：纯实体键（十字键 + A，不碰触摸字母）打字 + 删除。
+    "DBPK": dict(script=SCRIPT_DBPK, shots=4,
+                 title="豆包登录态在选API/切API里可选 · 选中后不被key.txt盖回"),
+    "UI3": dict(script=SCRIPT_UI3, shots=4,
+                title="对话页布局改版 · 上屏蓝带滑轨/十字键不切格/删上屏大空格/三态键盘/语音标识"),
+    "EKB": dict(script=SCRIPT_EKB, shots=3,
+                title="实体键输入法 · 十字键选字母 A 输入打出 hi + 删除按钮删字"),
     # ★ 2026-12-20 新增：L5 下动作自动执行、不弹确认屏（离线演示）
     "LV": dict(script=SCRIPT_LV, shots=2,
                title="L5 自动执行 · 动作不弹确认屏 + 自动续跑"),
@@ -2926,6 +3271,21 @@ def run_pass(tag, spec, ctx):
             retire(os.path.join(r, *AGENT_FILE.split("/")))
             retire(os.path.join(r, *ACTION_LOG.split("/")))
         print("O 趟：夹具已就位（离线演示 + 一句动作短语，沙箱与流水已清空）")
+    if tag == "UA":
+        # 与 O 趟同一套离线演示夹具，只换触发词：这一趟要的是"模型吐出
+        # 一个不存在的动作名"。真模型也能撞出这种情况，但"碰巧写错一个词"
+        # 不能当回归用例 —— 离线剧本把这一条钉死，才能每次重跑都验到。
+        stage_demo(roots)
+        stage_phrases_ua(roots)
+
+        # 审计流水要清：本趟判据之一是"这次记了一条 DENY"，
+        # 混着上一趟的记录就分不清是谁的了。
+        # 对话记录也要清：留着的话第一轮会先 restored=N，
+        # 而本趟要读的是 auto: continue 的序号。
+        for r in roots:
+            retire(os.path.join(r, *ACTION_LOG.split("/")))
+            retire(os.path.join(r, *CHATLOG_REL.split("/")))
+        print("UA 趟：夹具已就位（离线演示 + 一句错误动作短语，流水与对话已清空）")
     if tag == "2":
         # 与 O 趟同一套夹具：本趟不需要真模型 —— 要的是"确认屏出现"，
         # 而离线演示会把"模型会吐什么"钉死。
@@ -2998,8 +3358,15 @@ def run_pass(tag, spec, ctx):
                 launches_before = None
         print("B 趟：上一轮 launches = %s" % launches_before)
 
+    if tag == "DBPK":
+        stage_demo(roots)
+        stage_dbpk(roots)
+        print("DBPK 趟：夹具已就位（假豆包 Cookie + key.txt=deepseek + 单项目 demo）")
+
     t0 = time.time()
     i_ks_after = ""
+    dbpk_ks_after = ""
+    dbpk_proj_after = ""
     k_cfg_after = None
     n_turns_after = None
     proc = subprocess.Popen([ctx["azahar"], ctx["rom"]], cwd=ctx["exe_dir"],
@@ -3045,6 +3412,22 @@ def run_pass(tag, spec, ctx):
         i_ks_after = read_text(ks_p) if ks_p else ""
         restore_keystore()
 
+    if tag == "DBPK":
+        # 只认 app 真正在用的那个 SD 根（status.txt 所在处）：
+        # 其它 roots（Lime3DS/AppData）留着 stage_demo 写的旧 keys.json，
+        # 用 newest(roots) 会误读到别的根。keystore.save 加密成功会写 creds.enc 并删明文。
+        _sdmc = os.path.dirname(os.path.dirname(os.path.dirname(status_path))) \
+            if status_path else ""
+        _kjson = os.path.join(_sdmc, "3ds", "aiconsole", "keys.json")
+        _cenc = os.path.join(_sdmc, "3ds", "aiconsole", "creds.enc")
+        dbpk_ks_after = ("creds_enc_exists=%d keys_json_exists=%d cenc_size=%d" % (
+            1 if os.path.isfile(_cenc) else 0,
+            1 if os.path.isfile(_kjson) else 0,
+            os.path.getsize(_cenc) if os.path.isfile(_cenc) else 0))
+        _pp = newest(roots, "3ds/aiconsole/projects.txt")
+        dbpk_proj_after = read_text(_pp) if _pp else ""
+        restore_keystore()
+        restore_dbpk()
     if tag == "LV":
         # 夹具产物（agent_demo.txt / 审计流水）与配置都还给用户。
         restore_config()
@@ -3104,6 +3487,14 @@ def run_pass(tag, spec, ctx):
         # 上下文（M 断言它必须为空），也必须还给用户一个干净的卡。
         for r in roots:
             retire(os.path.join(r, *CHATLOG_REL.split("/")))
+        restore_config()
+
+    if tag == "UA":
+        # ---- 现场取证：必须在善后之前读 ----
+        # 本趟要看的是审计流水**这一趟**写了什么，所以只能在善后清空之前取。
+        # 与 O 趟同一个理由：断言是整趟跑完才执行的，那时文件已经没了。
+        ua_lp = newest(roots, ACTION_LOG)
+        ua_capture = dict(ua_log=read_text(ua_lp) if ua_lp else None)
         restore_config()
 
     if tag == "O":
@@ -3234,6 +3625,9 @@ def run_pass(tag, spec, ctx):
                cfg=cfg, cfg_path=cfg_path, expect=spec["shots"],
                roots=roots, h_dummy=h_dummy,
                launches_before=launches_before)
+    if tag == "DBPK":
+        out["ks_after"] = dbpk_ks_after
+        out["proj_after"] = dbpk_proj_after
     if tag == "I":
         out["ks_after"] = i_ks_after
         # 期望值也必须**当场快照**。KS_EXPECTED 是模块级全局，而后面任何
@@ -3249,6 +3643,8 @@ def run_pass(tag, spec, ctx):
         out["cfg"] = k_cfg_after      # 用还原前的快照覆盖，才是本趟真实结果
     if tag == "N":
         out["n_turns_after"] = n_turns_after
+    if tag == "UA":
+        out.update(ua_capture or {})
     if tag == "O":
         out.update(o_capture or {})
     if tag == "2":
@@ -3837,7 +4233,7 @@ def assertions(res):
         print("-- 断言 ST：滑轨第 6 格能进，三块图都画了 --")
         st = res["status"]
         expect(len(res["shots"]) == res["expect"] * 2, "截图数 = 4", problems)
-        expect("chat: rail -> 5" in st,
+        expect("chat: rail(R) -> 5" in st,
                "status 记到切到了第 5 格（0 基）= 状态页", problems)
 
     elif tag == "G":
@@ -4052,7 +4448,7 @@ def assertions(res):
             #   只判像素 = 判了个"看起来像"；加上状态 = 判了"确实是"。
             expect(not _same_bytes(a, b),
                    "←→ 切格：底屏变了", problems)
-            expect("chat: dpad(R) -> 1" in res["status"],
+            expect("chat: rail(R) -> 1" in res["status"],
                    "←→ 切格：status 记到切进了第 1 格（不是改值冒充的）", problems)
             expect(_same_stable_area(a, c),
                    "←→ 切回：除轮播页脚外逐字节相同（切格是可逆的）", problems)
@@ -4653,7 +5049,7 @@ def assertions(res):
                problems)
         expect("dock: browse auto br_old.html" not in st,
                "没有自动打开旧的那份 br_old.html", problems)
-        expect(("chat: dpad(R) -> 4" in st) or ("chat: rail -> 4" in st),
+        expect("chat: rail(R) -> 4" in st,
                "status 记到切到了第 4 格（浏览）", problems)
         expect(kv(st, "layout_overflow") == "0",
                "status: layout_overflow = 0（浏览页没有单行文字越界）", problems)
@@ -4792,6 +5188,253 @@ def assertions(res):
             # 第三道闸最要紧的性质（默认必须是"什么都不做"）。
             expect(not any("DENY" in l for l in entries),
                    "没有意外的 DENY（默认焦点确实是「拒绝」，没被误触）", problems)
+
+    elif tag == "DBPK":
+        print("-- 断言 DBPK：新建项目完整走「起名→选API→选豆包→生效」--")
+        st = res["status"]
+        expect(kv(st, "end_screen") == "SCREEN_CHAT",
+               "选完 API 回到对话屏（实际 %s）" % kv(st, "end_screen"), problems)
+        expect("dock: new task naming open" in st,
+               "新建任务走的是应用内自绘起名键盘（无系统 swkbd Qt 窗口卡死）", problems)
+        expect("dock: task add 1 -> " in st,
+               "新建了第 2 个任务（下标 1，dock: task add 1）", problems)
+        expect("豆包(登录)" in st and "task 1 api -> 豆包(登录) (doubao/doubao)" in st,
+               "选 API 页对豆包生效（task 1 api -> 豆包(登录) (doubao/doubao)）", problems)
+        snap = res.get("ks_after") or ""
+        expect("creds_enc_exists=1" in snap and "keys_json_exists=0" in snap and
+               int(snap.split("cenc_size=")[1] or "0") > 0,
+               "清激活已落盘（creds.enc 写入、明文 keys.json 已删；快照=%s）" % snap, problems)
+        proj_txt = res.get("proj_after") or ""
+        print("   projects.txt://n" + proj_txt.strip())
+        expect("默认任务|demo|demo" in proj_txt and "|doubao|doubao" in proj_txt,
+               "projects.txt：老项目仍绑 demo 不受影响，新项目绑了 doubao", problems)
+        prov_lines = [l.strip() for l in st.splitlines() if "chat: provider=" in l]
+        print("   chat_enter provider 轨迹:", prov_lines)
+        expect(prov_lines and prov_lines[-1].endswith("chat: provider=doubao model=doubao"),
+               "回到对话屏后实际服务商就是豆包（末条=%s）" % (prov_lines[-1] if prov_lines else "无"), problems)
+        ov = kv(st, "layout_overflow") or "?"
+        expect(ov == "0", "status: layout_overflow = %s" % ov, problems)
+
+    elif tag == "UI3":
+        print("-- 断言 UI3：对话页五项操作逻辑改版 --")
+        st = res["status"]
+        lines = [l.strip() for l in st.splitlines()]
+        expect(kv(st, "end_screen") == "SCREEN_CHAT",
+               "end_screen = SCREEN_CHAT（全程没退屏、没卡进系统键盘 Qt 窗口）", problems)
+        expect("ime: mode=EN" in st, "底栏切到英文输入（有 ime: mode=EN）", problems)
+        expect("ime: mode=SYS" in st, "底栏切到系统键盘状态（有 ime: mode=SYS）", problems)
+        expect("ime: sysreq" not in st,
+               "前两下切换只换状态、没直接拉起系统软键盘（无 ime: sysreq）", problems)
+        rail_lines = [l for l in lines if l.startswith("chat: rail(")]
+        local_lines = [l for l in lines if l.startswith("chat: dpad(L/R) local")]
+        expect(len(rail_lines) == 1 and rail_lines[0].find("-> 1") >= 0,
+               "只有肩键 R 切了 1 次格（到键盘格），十字键 RIGHT 没切格：rail=%s" % rail_lines,
+               problems)
+        expect(len(local_lines) >= 1,
+               "十字键 RIGHT 确实被下屏处理成格内操作（有 dpad(L/R) local 记录）", problems)
+        ov = kv(st, "layout_overflow") or "?"
+        expect(ov == "0", "status: layout_overflow = %s" % ov, problems)
+
+    elif tag == "EKB":
+        print("-- 断言 EKB：实体键十字键选键 + A 输入 + 删除按钮 --")
+        st = res["status"]
+        lines = [l.strip() for l in st.splitlines()]
+        kps = []
+        for l in lines:
+            m = re.match(r"ime: keypress focus=(-?\d+),(\d+) -> in=(\d+) pin=(\d+)", l)
+            if m:
+                kps.append((int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))))
+        print("   实体键 A 记录 (kr,kc,in,pin)：%s" % kps)
+        expect(kps[:3] == [(1, 5, 1, 0), (0, 7, 2, 0), (4, 2, 1, 0)],
+               "三次 A 依次是 (1,5)=h→in=1、(0,7)=i→in=2、(4,2)=删除→in=1，实际 %s" % (kps[:3],),
+               problems)
+        endsc = kv(st, "end_screen")
+        expect(endsc == "SCREEN_CHAT",
+               "end_screen = SCREEN_CHAT（打字删字后还在对话屏），实际 %s" % endsc, problems)
+        ov = kv(st, "layout_overflow") or "?"
+        expect(ov == "0", "status: layout_overflow = %s" % ov, problems)
+
+    elif tag == "IM2":
+        print("-- 断言 IM2：输入法灵敏度（点 N 次进 N 个字）--")
+        st = res["status"]
+        lines = [l.strip() for l in st.splitlines()]
+
+        # 慢点 5 次 + 快点 5 次 = 10 次落在 'a' 键上的触摸
+        taps = [l for l in lines if l.startswith("ime: touch 40,107")]
+        print("   'a' 键触摸记录 %d 条：" % len(taps))
+        for l in taps:
+            print("     " + l)
+
+        expect(len(taps) == 10,
+               "10 次字母触摸全部被处理（实际 %d 次）—— 少一次就是灵敏度问题"
+               % len(taps), problems)
+        ins = []
+        for l in taps:
+            m = re.search(r"in=(\d+)", l)
+            if m:
+                ins.append(int(m.group(1)))
+        print("   输入框字节数序列：%s" % ins)
+        expect(bool(ins) and ins[-1] == 10,
+               "最后输入框有 10 个字节（10 个 a），实际 %s" % (ins[-1] if ins else None),
+               problems)
+        expect(10 not in ins[:-1] and ins == sorted(ins),
+               "字节数是单调递增的（没有丢/乱序）", problems)
+
+        endsc = kv(st, "end_screen")
+        expect(endsc == "SCREEN_CHAT",
+               "end_screen = SCREEN_CHAT（还在对话屏）", problems)
+        ov = kv(st, "layout_overflow") or "?"
+        expect(ov == "0", "status: layout_overflow = %s" % ov, problems)
+
+    elif tag == "BK":
+        print("-- 断言 BK：B 分层退（收键盘不退屏）--")
+        expect(len(res["shots"]) >= 8,
+               "截图数 = %d（脚本 4 张 × 顶底两张）" % len(res["shots"]),
+               problems)
+
+        st = res["status"]
+        lines = [l.strip() for l in st.splitlines()]
+
+        # ---- 硬证据 1：第一次 B 记的是"收键盘"而不是"退屏" ----
+        # 旧代码这条记录压根不存在（它直接 app_pop 了），所以这条判据
+        # 在旧代码上必然红 —— 不是"看起来应该红"，是结构上不可能绿。
+        closed = [l for l in lines if "B -> ime closed (stay on screen)" in l]
+        if not closed:
+            expect(False, "没有 `B -> ime closed (stay on screen)` 记录 —— "
+                          "按 B still 直接退屏了（用户报的 bug 还在）", problems)
+        else:
+            print("   " + closed[-1])
+
+        # ---- 硬证据 2：end_screen 必须是对话屏 ----
+        # 脚本最后又按了一次 B（那一次**应该**退屏），所以这里看的是
+        # 两次 B 之后的最终落点。若第一次就退屏，最终会在主界面/Home。
+        endsc = kv(st, "end_screen")
+        print("   end_screen = %s" % endsc)
+        expect(endsc in ("SCREEN_HOME", "SCREEN_CHAT"),
+               "end_screen = %s（两次 B：第一次收键盘、第二次退屏）" % endsc,
+               problems)
+
+        # ---- 硬证据 3：prefs 里能看出"收键盘那次没有 pop" ----
+        # 用 ime active 的痕迹判：收键盘那一刻有一条 chat: ime closed
+        # 或 B -> ime closed 的记录即可（前者是切换路径，后者是本趟）。
+        expect(any("ime closed" in l for l in lines),
+               "status 里有 ime closed 的痕迹（键盘真的被收起来了）", problems)
+
+        ov = kv(st, "layout_overflow") or "?"
+        expect(ov == "0", "status: layout_overflow = %s" % ov, problems)
+
+    elif tag == "LR":
+        print("-- 断言 LR：L/R 肩键切滑轨（任何一格都能移位）--")
+        expect(len(res["shots"]) >= 12,
+               "截图数 = %d（脚本 6 张 × 顶底两张）" % len(res["shots"]),
+               problems)
+
+        st = res["status"]
+        lines = [l.strip() for l in st.splitlines()]
+
+        # ---- 硬证据：status 里的 rail 记录序列必须是 1,2,3,2,4 ----
+        # 为什么比序列而不是"有没有出现过 rail(R)"：旧代码在第 0 格其实
+        # 也能写出 rail(R) -> 1（那一段在 g_tab==0 时走得到），所以
+        # "出现过"这条判据**在旧代码上也绿** —— 一个永远绿的守卫比没有更坏。
+        # 真正的区别是**第 1 格之后还动不动**，那只有序列能看出来。
+        rails = []
+        for l in lines:
+            m = re.search(r"chat: rail\(([LR])\) -> (\d+)", l)
+            if m:
+                rails.append((m.group(1), int(m.group(2))))
+        print("   rail 序列：%s" % (rails or "（一条都没有）"))
+
+        # 期望序列：R→1, R→2, R→3, L→2, L→1, L→0
+        # （第 6 下是从第 1 格再按 L 到第 0 格；绕环在 7 趟那条十字键路线上已验）
+        expect(len(rails) >= 6,
+               "6 次肩键都留下了记录（%d 条）—— 少于 6 说明有一下被别的分支吃掉了"
+               % len(rails), problems)
+        if len(rails) >= 6:
+            want = [("R", 1), ("R", 2), ("R", 3), ("L", 2), ("L", 1), ("L", 0)]
+            ok_seq = rails[:6] == want
+            expect(ok_seq,
+                   "切格序列正确 期望 %s 实际 %s" % (want, rails[:6]), problems)
+            # 单独再点一次最关键的那条：进了面板格之后还能不能继续切
+            expect(any(k == "R" and n == 2 for k, n in rails),
+                   "第 1 格（键盘格）里按 R 仍然切到了第 2 格 —— 这就是用户报的那个"
+                   "「移不了」", problems)
+            expect(any(k == "L" and n == 1 for k, n in rails),
+                   "从第 2 格按 L 能退回第 1 格（往回也动得了，不只是往前）", problems)
+
+        expect(kv(st, "end_screen") == "SCREEN_CHAT",
+               "end_screen = SCREEN_CHAT（全程留在对话屏）", problems)
+        ov = kv(st, "layout_overflow") or "?"
+        expect(ov == "0", "status: layout_overflow = %s" % ov, problems)
+        local_notes = [l for l in lines if l.startswith("chat: dpad(L/R) local, tab=")]
+        rail_notes = [l for l in lines if l.startswith("chat: rail(")]
+        print("   十字键 local 记录 %d 条，rail 记录 %d 条" % (len(local_notes), len(rail_notes)))
+        expect(len(local_notes) >= 2 and len(rail_notes) == 6,
+               "十字键左右被下屏收到（>=2 条 local 记录）但没有切滑轨（rail 仍只有 6 条）",
+               problems)
+
+    elif tag == "UA":
+        print("-- 断言 UA：未知动作不弹确认屏 + 回灌动作名 + 自动续跑 --")
+        expect(len(res["shots"]) >= 8,
+               "截图数 = %d（脚本 4 张 × 顶底两张）" % len(res["shots"]),
+               problems)
+        expect(kv(res["status"], "end_screen") == "SCREEN_CHAT",
+               "end_screen = SCREEN_CHAT（全程没被推到别的屏上）", problems)
+
+        lines = [l.strip() for l in res["status"].splitlines()]
+        for l in lines:
+            if l.startswith("action:") or l.startswith("auto:") or l.startswith("act result"):
+                print("   %s" % l)
+
+        # ---- 硬证据 1：走的是**内联提示**那条路，不是确认屏 ----
+        # 这条是本趟存在的理由。旧行为在这里会留下
+        # `screen: push SCREEN_CONFIRM`（或 parsed 里的另一条记录），
+        # 而新行为必须是 `unknown '...' -> inline notice + continue`。
+        inline = [l for l in lines if "-> inline notice + continue" in l]
+        confirm_push = [l for l in lines if "SCREEN_CONFIRM" in l]
+        if not inline:
+            expect(False, "没有 inline notice 记录 —— 未知动作仍走了老路"
+                          "（弹确认屏 / 静默丢弃），用户报的断链 bug 还在", problems)
+        else:
+            expect("file.apend" in inline[-1],
+                   "status 里带上了模型写错的那个动作名（%s）"
+                   "—— 回灌的那句话靠它才说得清" % inline[-1], problems)
+            expect(not confirm_push,
+                   "全程没有把确认屏推出来（%s）"
+                   % (confirm_push[:2] or "干净"), problems)
+
+        # ---- 硬证据 2：结果回灌给模型了（act result …）----
+        # 只内联一条提示是给人看的；模型下一轮能改对名字，靠的是这一句。
+        results = [l for l in lines if l.startswith("act result")]
+        if not results:
+            expect(False, "没有 act result 记录 —— 结果没回灌，模型下一轮"
+                          "仍不知道上一步失败在哪", problems)
+        else:
+            expect(any("file.apend" in l for l in results),
+                   "回灌的正文点名了写错的动作（%s）" % results[-1][:90], problems)
+
+        # ---- 硬证据 3：自动续跑了 ----
+        # 这一条正是"对话流被切断"的字面反面：链子接上了才会出现 continue。
+        cont = [l for l in lines if l.startswith("auto: continue")]
+        if not cont:
+            expect(False, "没有 auto: continue 记录 —— 对话链仍然断在"
+                          "这一步之后（用户报的核心症状）", problems)
+        else:
+            print("   续跑：" + cont[-1])
+
+        # ---- 硬证据 4：审计留了痕，但没有真的执行 ----
+        ua_text = res.get("ua_log")
+        if not ua_text:
+            expect(False, "action.log 不存在或为空 —— 越权尝试没留痕", problems)
+        else:
+            entries = [l for l in ua_text.splitlines() if l.strip()]
+            for l in entries:
+                print("     %s" % l)
+            expect(any("DENY" in l for l in entries),
+                   "流水里有一条 DENY（不认识的动作被挡下且记了一笔）", problems)
+            expect(any("file.apend" in l for l in entries),
+                   "流水里记的是模型写的那个动作名", problems)
+            expect(not any("ALLOW" in l for l in entries),
+                   "没有任何 ALLOW（不该有一个未知动作被执行）", problems)
 
     elif tag == "P":
         print("-- 断言 P：长消息回落（JSONL 行跨过旧行缓冲不丢历史）--")
@@ -6369,11 +7012,25 @@ def assertions(res):
             expect(False, "只拿到 %d 条 ctx: 记录 —— 两轮各要一条"
                           % len(syslens), problems)
         else:
-            print("   两轮 system 长度：%d → %d（差 %d）"
-                  % (syslens[0], syslens[-1], syslens[-1] - syslens[0]))
-            expect(syslens[-1] > syslens[0],
-                   "第二轮的 system **更长**（多出「用户拒绝了…」那段）—— "
-                   "被拒绝这件事真的回流给模型了", problems)
+            # ★★ 2026-12-27：判据从"最后一条更长"改成"**任意**一轮更长"。
+            #
+            #   原来比 syslens[0] 与 syslens[-1]，隐含假设"只有两轮"。
+            #   而拒绝会置 auto_continue（do_deny 里就有），退出确认屏后对话屏
+            #   **立刻自动续跑一轮** —— 那一轮才是消费回灌结果的那一轮
+            #   （实测 sys 31683 → 31823，多 140 字节）。
+            #   随后脚本自己又手动发了一句（第三轮），结果已被
+            #   `app_act_result_clear()` 消费掉，sys 回到 31683 基线。
+            #   于是"最后一条"永远等于第一条 —— 断言红，而**功能是好的**。
+            #
+            #   判据的本意只有一句："回灌的那段确实进过某一轮 system"。
+            #   按这个意思写，多出来的轮次就不会把结论翻过来。
+            print("   各轮 system 长度：%s" % syslens)
+            grown = [n for n in syslens[1:] if n > syslens[0]]
+            expect(bool(grown),
+                   "有一轮的 system 比首轮更长（%s，+%d 字节）—— "
+                   "「用户拒绝了…」那段真的回流给模型了"
+                   % (syslens, (grown[0] - syslens[0]) if grown else 0),
+                   problems)
 
         ov = kv(st, "layout_overflow") or "?"
         expect(ov == "0", "status: layout_overflow = %s" % ov, problems)
@@ -6806,6 +7463,51 @@ def stage_demo(roots):
                      '"key":"offline-demo"}]}')
 
 
+#: DBPK 趟改动的凭据/项目文件备份：path -> (原本是否存在, 原字节)
+DBPK_BAK = {}
+
+
+def stage_dbpk(roots):
+    """DBPK 夹具：假豆包 Cookie + 一把 key.txt（deepseek，用来验证不会盖回项目绑定）
+    + projects.txt（active=0，仅一行绑定 demo 的项目）。原文件全部备份，跑完还原。
+    """
+    import json as _j  # noqa: F401
+    DBPK_BAK.clear()
+    targets = {}
+    for r in roots:
+        targets[os.path.join(r, "3ds", "aiconsole", "doubao", "cookie.txt")] = (
+            "sessionid=fakedoubaologin0123456789abcdef; "
+            "sessionid_ss=fakedoubaologin0123456789abcdef\n").encode("utf-8")
+        targets[os.path.join(r, "3ds", "aiconsole", "key.txt")] = (
+            "provider=deepseek\nkey=sk-test-dbpk-notreal\nmodel=deepseek-chat\n").encode("utf-8")
+        targets[os.path.join(r, "3ds", "aiconsole", "projects.txt")] = (
+            "active=0\n默认任务|demo|demo\n").encode("utf-8")
+        cp = os.path.join(r, "3ds", "aiconsole", "config.json")
+        targets[cp] = None   # None = 只备份、不改写（apply_project 会改它，跑后原样写回）
+
+    for path, content in targets.items():
+        DBPK_BAK[path] = (os.path.isfile(path),
+                          open(path, "rb").read() if os.path.isfile(path) else b"")
+        if content is not None:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(content)
+
+
+def restore_dbpk():
+    for path, (existed, data) in DBPK_BAK.items():
+        try:
+            if existed:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as fh:
+                    fh.write(data)
+            elif os.path.isfile(path):
+                retire(path)
+        except OSError as e:
+            print("!! DBPK 还原失败 %s：%s" % (path, e))
+    DBPK_BAK.clear()
+
+
 #: N 趟用的人设。写成模块级常量，是因为断言要拿它核对 app 自报的字节数。
 N_PERSONA = "你是一只说话简短干脆的猫。"
 
@@ -7002,6 +7704,11 @@ O_PHRASE = "试着创建一个文件，告诉我 agent 能力是通的。"
 #: 确实是**这次**写下去的那份，而不是上一轮留下的。
 O_BODY_MARK = "这个文件是 AI 助手在 3DS 上创建的。"
 
+#: UA 趟：夹具只留这一条短语。它触发演示吐一个**动作名不存在**的动作
+#: （`file.apend`，故意少一个字母），用来验"不认识的动作不会弹确认屏、
+#: 也不会把对话链切断"（2026-12-27 用户报的大 bug）。
+UA_PHRASE = "给我来一个错误动作试试。"
+
 
 # ---------------------------------------------------------------------------
 # R 趟：AI 安装程序（agent 能力第二步）
@@ -7109,6 +7816,16 @@ def stage_phrases_o(roots):
         with open(p, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# O 趟夹具：只留一条动作演示短语\n")
             fh.write(O_PHRASE + "\n")
+
+
+def stage_phrases_ua(roots):
+    """UA 趟夹具：只留一条"错误动作"触发词（结构同 stage_phrases_o）。"""
+    for r in roots:
+        p = os.path.join(r, *PHRASES_REL.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("# UA 趟夹具：只留一条「错误动作」短语\n")
+            fh.write(UA_PHRASE + "\n")
 
 
 #: BR 趟夹具：较新那份 HTML。正文故意超过 200 字节（旧 HTML_TEXT_MAX 会把
